@@ -1,0 +1,138 @@
+import React, { useEffect, useState } from "react";
+import { Save, Database, Sparkles } from "lucide-react";
+import { api } from "../api";
+import type { AppSettings } from "../types";
+
+interface Props {
+  onToast: (msg: string) => void;
+}
+
+export const SettingsView: React.FC<Props> = ({ onToast }) => {
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.getSettings().then(setSettings).catch((e) => setError(String(e)));
+  }, []);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settings) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const saved = await api.saveSettings(settings);
+      setSettings(saved);
+      onToast("Settings saved to local SQLite database.");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (!settings) return <div className="empty-state">Loading settings...</div>;
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1>AI &amp; Database Settings</h1>
+          <p>Configure your question generation engine and inspect local SQLite storage.</p>
+        </div>
+      </div>
+
+      {error && <div className="alert alert-error">{error}</div>}
+
+      <div className="grid-2" style={{ alignItems: "start" }}>
+        <form className="card" onSubmit={handleSave}>
+          <div className="card-header">
+            <h3 className="card-title"><Sparkles size={16} color="#7c3aed" /> AI Generation Engine</h3>
+          </div>
+
+          <div className="field">
+            <label>Provider</label>
+            <select
+              className="select"
+              value={settings.aiProvider}
+              onChange={(e) => setSettings({ ...settings, aiProvider: e.target.value as AppSettings["aiProvider"] })}
+            >
+              <option value="local">Local Exam Synthesizer (Offline, Zero API Key)</option>
+              <option value="openai">OpenAI-Compatible API (OpenAI / Ollama / LM Studio)</option>
+              <option value="gemini">Google Gemini API</option>
+            </select>
+          </div>
+
+          {settings.aiProvider !== "local" && (
+            <>
+              {settings.aiProvider === "openai" && (
+                <div className="field">
+                  <label>API Base URL</label>
+                  <input
+                    className="input"
+                    value={settings.apiBaseUrl}
+                    onChange={(e) => setSettings({ ...settings, apiBaseUrl: e.target.value })}
+                    placeholder="https://api.openai.com/v1 or http://localhost:11434/v1"
+                  />
+                </div>
+              )}
+              <div className="field">
+                <label>Model Name</label>
+                <input
+                  className="input"
+                  value={settings.modelName}
+                  onChange={(e) => setSettings({ ...settings, modelName: e.target.value })}
+                  placeholder={settings.aiProvider === "gemini" ? "gemini-2.0-flash" : "gpt-4o-mini"}
+                />
+              </div>
+              <div className="field">
+                <label>API Key (stored locally in SQLite)</label>
+                <input
+                  className="input"
+                  type="password"
+                  value={settings.apiKey}
+                  onChange={(e) => setSettings({ ...settings, apiKey: e.target.value })}
+                  placeholder="sk-..."
+                />
+              </div>
+            </>
+          )}
+
+          <div className="field">
+            <label>Default Passing Score (%)</label>
+            <input
+              className="input"
+              type="number"
+              min={40}
+              max={100}
+              value={settings.defaultPassingScore}
+              onChange={(e) => setSettings({ ...settings, defaultPassingScore: Number(e.target.value) || 70 })}
+            />
+          </div>
+
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            <Save size={15} /> {saving ? "Saving..." : "Save Configuration"}
+          </button>
+        </form>
+
+        <div className="card">
+          <div className="card-header">
+            <h3 className="card-title"><Database size={16} color="#2563eb" /> Local SQLite Storage</h3>
+            <span className="badge badge-green">Connected</span>
+          </div>
+          <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+            All users, password hashes, generated tests, ranked questions, and historical attempt records live inside a single local SQLite file on this machine.
+          </p>
+          <div style={{ padding: 12, borderRadius: 8, background: "var(--surface-alt)", border: "1px solid var(--border)" }}>
+            <div style={{ fontSize: 11.5, fontWeight: 600, color: "#64748b", marginBottom: 4 }}>DATABASE PATH</div>
+            <div className="mono" style={{ wordBreak: "break-all" }}>{settings.dbPath}</div>
+          </div>
+          <div className="alert alert-info" style={{ marginTop: 14, marginBottom: 0 }}>
+            If an external AI API fails or no key is set, ExamForge gracefully falls back to the built-in offline synthesizer and still runs the full Validation &amp; Ranking pipeline.
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

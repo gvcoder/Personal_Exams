@@ -1,0 +1,256 @@
+import React, { useEffect, useState, useCallback, useRef } from "react";
+import { Clock, Flag, ChevronLeft, ChevronRight, Send, X } from "lucide-react";
+import { api } from "../api";
+import type { AttemptDetail, TestDetail, User } from "../types";
+import { Modal } from "./ConfirmDialog";
+
+interface Props {
+  test: TestDetail;
+  user: User;
+  onComplete: (attempt: AttemptDetail) => void;
+  onExit: () => void;
+}
+
+export const ExamRunner: React.FC<Props> = ({ test, user, onComplete, onExit }) => {
+  const totalSeconds = Math.max(60, test.summary.timeLimitMinutes * 60);
+  const [remaining, setRemaining] = useState(totalSeconds);
+  const [index, setIndex] = useState(0);
+  const [answers, setAnswers] = useState<Record<string, number>>({});
+  const [flagged, setFlagged] = useState<Record<string, boolean>>({});
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submittedRef = useRef(false);
+
+  const questions = test.questions;
+  const current = questions[index];
+  const answeredCount = Object.keys(answers).length;
+  const flaggedCount = Object.values(flagged).filter(Boolean).length;
+
+  const doSubmit = useCallback(async () => {
+    if (submittedRef.current) return;
+    submittedRef.current = true;
+    setSubmitting(true);
+    setConfirmOpen(false);
+    setError(null);
+    try {
+      const elapsed = Math.max(1, totalSeconds - remaining);
+      const payload = questions.map((q) => ({
+        questionId: q.id,
+        selectedIndex: answers[q.id] !== undefined ? answers[q.id] : null,
+        flagged: !!flagged[q.id],
+      }));
+      const result = await api.submitAttempt({
+        testId: test.summary.id,
+        userId: user.id,
+        durationSeconds: elapsed,
+        answers: payload,
+      });
+      onComplete(result);
+    } catch (err) {
+      submittedRef.current = false;
+      setSubmitting(false);
+      setError(String(err));
+    }
+  }, [answers, flagged, onComplete, questions, remaining, test.summary.id, totalSeconds, user.id]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setRemaining((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(id);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (remaining === 0 && !submittedRef.current) {
+      doSubmit();
+    }
+  }, [remaining, doSubmit]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (confirmOpen || !current) return;
+      if (e.key === "ArrowRight" && index < questions.length - 1) setIndex(index + 1);
+      if (e.key === "ArrowLeft" && index > 0) setIndex(index - 1);
+      if (e.key.toLowerCase() === "f") {
+        setFlagged((prev) => ({ ...prev, [current.id]: !prev[current.id] }));
+      }
+      const upper = e.key.toUpperCase();
+      if (["A", "B", "C", "D"].includes(upper)) {
+        const optIdx = upper.charCodeAt(0) - 65;
+        if (optIdx >= 0 && optIdx < current.options.length) {
+          setAnswers((prev) => ({ ...prev, [current.id]: optIdx }));
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [confirmOpen, current, index, questions.length]);
+
+  const mins = Math.floor(remaining / 60);
+  const secs = remaining % 60;
+  const isLow = remaining < 120;
+
+  if (!current) {
+    return (
+      <div className="empty-state">
+        <p>This exam contains no questions.</p>
+        <button className="btn btn-secondary" onClick={onExit}>Back</button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <div className="page-header" style={{ marginBottom: 16 }}>
+        <div>
+          <div className="flex-row" style={{ marginBottom: 4 }}>
+            <h1 style={{ fontSize: 20 }}>{test.summary.title}</h1>
+            <span className="badge badge-blue">{test.summary.examStyle}</span>
+          </div>
+          <p>
+            Question {index + 1} of {questions.length} · Shortcuts: A-D select, ←/→ move, F flag
+          </p>
+        </div>
+        <div className="flex-row">
+          <div className={`timer-pill ${isLow ? "low" : ""}`}>
+            <Clock size={15} />
+            {mins.toString().padStart(2, "0")}:{secs.toString().padStart(2, "0")}
+          </div>
+          <button className="btn btn-ghost btn-sm" onClick={onExit}>
+            <X size={15} /> Exit
+          </button>
+        </div>
+      </div>
+
+      {error && <div className="alert alert-error">{error}</div>}
+
+      <div className="exam-shell">
+        <div className="card" style={{ padding: 26 }}>
+          <div className="flex-between" style={{ marginBottom: 16 }}>
+            <div className="flex-row">
+              <span className="q-rank">Q{index + 1}</span>
+              <span className={`badge ${current.qType === "scenario" ? "badge-blue" : "badge-purple"}`}>
+                {current.qType === "scenario" ? "Scenario-Based" : "Definition / Abbreviation"}
+              </span>
+              <span className="badge badge-slate">{current.topic}</span>
+              <span className={`badge ${
+                current.complexity === "high" ? "badge-red" : current.complexity === "low" ? "badge-slate" : "badge-amber"
+              }`}>
+                {current.complexity}
+              </span>
+            </div>
+            <button
+              className={`btn btn-sm ${flagged[current.id] ? "btn-danger" : "btn-secondary"}`}
+              onClick={() => setFlagged((prev) => ({ ...prev, [current.id]: !prev[current.id] }))}
+            >
+              <Flag size={13} /> {flagged[current.id] ? "Flagged" : "Flag for Review"}
+            </button>
+          </div>
+
+          <div style={{ fontSize: 16, fontWeight: 500, lineHeight: 1.6, marginBottom: 22 }}>
+            {current.prompt}
+          </div>
+
+          <div>
+            {current.options.map((opt, idx) => {
+              const selected = answers[current.id] === idx;
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  className={`exam-option ${selected ? "selected" : ""}`}
+                  onClick={() => setAnswers((prev) => ({ ...prev, [current.id]: idx }))}
+                >
+                  <span className="opt-letter">{String.fromCharCode(65 + idx)}</span>
+                  <span>{opt}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex-between" style={{ marginTop: 22, paddingTop: 16, borderTop: "1px solid var(--border)" }}>
+            <button
+              className="btn btn-secondary"
+              disabled={index === 0}
+              onClick={() => setIndex(index - 1)}
+            >
+              <ChevronLeft size={16} /> Previous
+            </button>
+
+            {index < questions.length - 1 ? (
+              <button className="btn btn-primary" onClick={() => setIndex(index + 1)}>
+                Next <ChevronRight size={16} />
+              </button>
+            ) : (
+              <button className="btn btn-success" onClick={() => setConfirmOpen(true)} disabled={submitting}>
+                <Send size={15} /> Submit Exam
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="card-header">
+            <h3 className="card-title">Question Navigator</h3>
+          </div>
+          <div style={{ fontSize: 12.5, color: "var(--text-muted)", marginBottom: 12 }}>
+            Answered: <strong>{answeredCount}/{questions.length}</strong> · Flagged: <strong>{flaggedCount}</strong>
+          </div>
+          <div className="q-grid" style={{ marginBottom: 18 }}>
+            {questions.map((q, i) => {
+              const cls = [
+                "q-dot",
+                i === index ? "current" : answers[q.id] !== undefined ? "answered" : "",
+                flagged[q.id] ? "flagged" : "",
+              ].join(" ");
+              return (
+                <button key={q.id} className={cls} onClick={() => setIndex(i)}>
+                  {i + 1}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            className="btn btn-success"
+            style={{ width: "100%" }}
+            onClick={() => setConfirmOpen(true)}
+            disabled={submitting}
+          >
+            <Send size={15} /> {submitting ? "Scoring..." : "Finish & Submit Exam"}
+          </button>
+        </div>
+      </div>
+
+      <Modal
+        open={confirmOpen}
+        title="Submit Exam?"
+        onClose={() => setConfirmOpen(false)}
+        footer={
+          <>
+            <button className="btn btn-secondary" onClick={() => setConfirmOpen(false)}>Keep Reviewing</button>
+            <button className="btn btn-success" onClick={doSubmit} disabled={submitting}>
+              {submitting ? "Submitting..." : "Confirm & Submit"}
+            </button>
+          </>
+        }
+      >
+        <p style={{ marginTop: 0 }}>
+          You have answered <strong>{answeredCount}</strong> of <strong>{questions.length}</strong> questions
+          {flaggedCount > 0 ? ` (${flaggedCount} flagged for review)` : ""}.
+        </p>
+        {answeredCount < questions.length && (
+          <div className="alert alert-info" style={{ marginBottom: 0 }}>
+            {questions.length - answeredCount} unanswered question(s) will be scored as incorrect.
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+};
