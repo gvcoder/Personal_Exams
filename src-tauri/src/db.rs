@@ -6,6 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
 use std::path::PathBuf;
 use uuid::Uuid;
 
+const CURRENT_SCHEMA_VERSION: i32 = 2;
+
 pub struct Database {
     pub path: PathBuf,
 }
@@ -20,6 +22,7 @@ impl Database {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")
             .map_err(|e| e.to_string())?;
         db.init_schema(&conn)?;
+        db.run_migrations(&conn)?;
         db.seed_if_empty(&conn)?;
         Ok(db)
     }
@@ -42,6 +45,7 @@ impl Database {
                 role TEXT NOT NULL CHECK(role IN ('admin', 'user')),
                 password_hash TEXT NOT NULL,
                 is_active INTEGER NOT NULL DEFAULT 1,
+                must_change_password INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
 
@@ -123,6 +127,65 @@ impl Database {
         Ok(())
     }
 
+    fn run_migrations(&self, conn: &Connection) -> Result<(), String> {
+        let mut version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| format!("Failed to read schema version: {}", e))?;
+
+        if version < 1 {
+            conn.execute_batch("PRAGMA user_version = 1;")
+                .map_err(|e| format!("Migration v1 failed: {}", e))?;
+            version = 1;
+        }
+
+        if version < 2 {
+            // Idempotently add must_change_password to existing v1 databases.
+            let mut has_col = false;
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(users)")
+                .map_err(|e| e.to_string())?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            for c in cols {
+                if c.map_err(|e| e.to_string())? == "must_change_password" {
+                    has_col = true;
+                }
+            }
+            drop(stmt);
+
+            if !has_col {
+                conn.execute_batch(
+                    "ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;",
+                )
+                .map_err(|e| format!("Migration v2 ALTER failed: {}", e))?;
+            }
+
+            // Require password rotation for the seeded default admin only if it still uses 'admin123'.
+            let admin_hash: Option<String> = conn
+                .query_row(
+                    "SELECT password_hash FROM users WHERE id = 'usr-admin-001'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(h) = admin_hash {
+                if verify_password("admin123", &h) {
+                    let _ = conn.execute(
+                        "UPDATE users SET must_change_password = 1 WHERE id = 'usr-admin-001'",
+                        [],
+                    );
+                }
+            }
+
+            conn.execute_batch(&format!("PRAGMA user_version = {};", CURRENT_SCHEMA_VERSION))
+                .map_err(|e| format!("Migration v2 version bump failed: {}", e))?;
+        }
+
+        Ok(())
+    }
+
     fn seed_if_empty(&self, conn: &Connection) -> Result<(), String> {
         let user_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
@@ -140,20 +203,20 @@ impl Database {
         let user_hash = hash_password("pass123");
 
         conn.execute(
-            "INSERT INTO users (id, username, full_name, email, role, password_hash, is_active, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+            "INSERT INTO users (id, username, full_name, email, role, password_hash, is_active, must_change_password, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, ?7)",
             params![admin_id, "admin", "System Administrator", "admin@examforge.local", "admin", admin_hash, now],
         ).map_err(|e| e.to_string())?;
 
         conn.execute(
-            "INSERT INTO users (id, username, full_name, email, role, password_hash, is_active, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+            "INSERT INTO users (id, username, full_name, email, role, password_hash, is_active, must_change_password, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, ?7)",
             params![alice_id, "alice", "Alice Chen", "alice.chen@examforge.local", "user", user_hash, now],
         ).map_err(|e| e.to_string())?;
 
         conn.execute(
-            "INSERT INTO users (id, username, full_name, email, role, password_hash, is_active, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+            "INSERT INTO users (id, username, full_name, email, role, password_hash, is_active, must_change_password, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, ?7)",
             params![marcus_id, "marcus", "Marcus Patel", "marcus.patel@examforge.local", "user", user_hash, now],
         ).map_err(|e| e.to_string())?;
 
@@ -408,7 +471,7 @@ impl Database {
         let conn = self.conn()?;
         let row: Option<(User, String)> = conn
             .query_row(
-                "SELECT id, username, full_name, email, role, is_active, created_at, password_hash
+                "SELECT id, username, full_name, email, role, is_active, must_change_password, created_at, password_hash
                  FROM users WHERE username = ?1 COLLATE NOCASE",
                 params![username.trim()],
                 |r| {
@@ -420,9 +483,10 @@ impl Database {
                             email: r.get(3)?,
                             role: r.get(4)?,
                             is_active: r.get::<_, i32>(5)? == 1,
-                            created_at: r.get(6)?,
+                            must_change_password: r.get::<_, i32>(6)? == 1,
+                            created_at: r.get(7)?,
                         },
-                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
                     ))
                 },
             )
@@ -449,11 +513,63 @@ impl Database {
         Ok(user)
     }
 
+    pub fn change_own_password(
+        &self,
+        user_id: &str,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<User, String> {
+        if new_password.len() < 8 {
+            return Err("New password must be at least 8 characters.".into());
+        }
+        if new_password == current_password {
+            return Err("New password must be different from your current password.".into());
+        }
+        let conn = self.conn()?;
+        let stored_hash: String = conn
+            .query_row(
+                "SELECT password_hash FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "User not found.".to_string())?;
+
+        if !verify_password(current_password, &stored_hash) {
+            return Err("Current password is incorrect.".into());
+        }
+
+        let new_hash = hash_password(new_password);
+        conn.execute(
+            "UPDATE users SET password_hash = ?1, must_change_password = 0 WHERE id = ?2",
+            params![new_hash, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.query_row(
+            "SELECT id, username, full_name, email, role, is_active, must_change_password, created_at
+             FROM users WHERE id = ?1",
+            params![user_id],
+            |r| {
+                Ok(User {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    full_name: r.get(2)?,
+                    email: r.get(3)?,
+                    role: r.get(4)?,
+                    is_active: r.get::<_, i32>(5)? == 1,
+                    must_change_password: r.get::<_, i32>(6)? == 1,
+                    created_at: r.get(7)?,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+
     pub fn list_users(&self) -> Result<Vec<User>, String> {
         let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, username, full_name, email, role, is_active, created_at
+                "SELECT id, username, full_name, email, role, is_active, must_change_password, created_at
                  FROM users ORDER BY role ASC, created_at DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -466,7 +582,8 @@ impl Database {
                     email: r.get(3)?,
                     role: r.get(4)?,
                     is_active: r.get::<_, i32>(5)? == 1,
-                    created_at: r.get(6)?,
+                    must_change_password: r.get::<_, i32>(6)? == 1,
+                    created_at: r.get(7)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -492,8 +609,8 @@ impl Database {
         let hash = hash_password(&req.password);
 
         conn.execute(
-            "INSERT INTO users (id, username, full_name, email, role, password_hash, is_active, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+            "INSERT INTO users (id, username, full_name, email, role, password_hash, is_active, must_change_password, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, ?7)",
             params![
                 id,
                 username,
@@ -519,6 +636,7 @@ impl Database {
             email: req.email.trim().to_string(),
             role: role.to_string(),
             is_active: true,
+            must_change_password: false,
             created_at: now,
         })
     }
@@ -541,7 +659,7 @@ impl Database {
                 }
                 let hash = hash_password(&pw);
                 conn.execute(
-                    "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                    "UPDATE users SET password_hash = ?1, must_change_password = 0 WHERE id = ?2",
                     params![hash, req.id],
                 )
                 .map_err(|e| e.to_string())?;
@@ -549,7 +667,7 @@ impl Database {
         }
 
         conn.query_row(
-            "SELECT id, username, full_name, email, role, is_active, created_at FROM users WHERE id = ?1",
+            "SELECT id, username, full_name, email, role, is_active, must_change_password, created_at FROM users WHERE id = ?1",
             params![req.id],
             |r| {
                 Ok(User {
@@ -559,7 +677,8 @@ impl Database {
                     email: r.get(3)?,
                     role: r.get(4)?,
                     is_active: r.get::<_, i32>(5)? == 1,
-                    created_at: r.get(6)?,
+                    must_change_password: r.get::<_, i32>(6)? == 1,
+                    created_at: r.get(7)?,
                 })
             },
         )
@@ -1317,5 +1436,45 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
         self.get_settings()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("examforge_test_{}_{}.db", name, Uuid::new_v4().simple()))
+    }
+
+    #[test]
+    fn fresh_db_migrates_and_requires_default_admin_password_change() {
+        let path = temp_db_path("migrate");
+        let db = Database::open(path.clone()).expect("open db");
+
+        let conn = db.conn().unwrap();
+        let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+
+        let admin = db.login("admin", "admin123").expect("admin login");
+        assert!(admin.must_change_password);
+
+        let alice = db.login("alice", "pass123").expect("alice login");
+        assert!(!alice.must_change_password);
+
+        // Reject wrong current password, too-short, or unchanged password
+        assert!(db.change_own_password(&admin.id, "wrong", "StrongPass99!").is_err());
+        assert!(db.change_own_password(&admin.id, "admin123", "short").is_err());
+        assert!(db.change_own_password(&admin.id, "admin123", "admin123").is_err());
+
+        // Valid change clears must_change_password and works on subsequent login
+        let updated = db
+            .change_own_password(&admin.id, "admin123", "StrongPass99!")
+            .expect("change password");
+        assert!(!updated.must_change_password);
+        assert!(db.login("admin", "admin123").is_err());
+        assert!(!db.login("admin", "StrongPass99!").unwrap().must_change_password);
+
+        let _ = std::fs::remove_file(path);
     }
 }

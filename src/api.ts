@@ -40,6 +40,13 @@ export const api = {
     }
   },
 
+  changeOwnPassword: (currentPassword: string, newPassword: string) =>
+    invoke<User>("change_own_password", {
+      token: requireToken(),
+      currentPassword,
+      newPassword,
+    }),
+
   listUsers: () => invoke<User[]>("list_users", { token: requireToken() }),
   createUser: (req: CreateUserRequest) =>
     invoke<User>("create_user", { token: requireToken(), req }),

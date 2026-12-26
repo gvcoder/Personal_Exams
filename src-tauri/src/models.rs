@@ -9,6 +9,7 @@ pub struct User {
     pub email: String,
     pub role: String, // "admin" | "user"
     pub is_active: bool,
+    pub must_change_password: bool,
     pub created_at: String,
 }
 

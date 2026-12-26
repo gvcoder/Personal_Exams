@@ -13,6 +13,7 @@ pub struct Session {
     #[allow(dead_code)]
     pub username: String,
     pub role: String, // "admin" | "user"
+    pub must_change_password: bool,
 }
 
 impl Session {
@@ -47,6 +48,7 @@ impl SessionStore {
                 user_id: user.id.clone(),
                 username: user.username.clone(),
                 role: user.role.clone(),
+                must_change_password: user.must_change_password,
             },
         );
         token
@@ -63,8 +65,16 @@ impl SessionStore {
             .ok_or_else(|| "Session expired or invalid. Please sign in again.".into())
     }
 
-    pub fn require_admin(&self, token: &str) -> Result<Session, String> {
+    pub fn get_active_session(&self, token: &str) -> Result<Session, String> {
         let session = self.get_session(token)?;
+        if session.must_change_password {
+            return Err("Password change required before accessing this feature.".into());
+        }
+        Ok(session)
+    }
+
+    pub fn require_admin(&self, token: &str) -> Result<Session, String> {
+        let session = self.get_active_session(token)?;
         if !session.is_admin() {
             return Err("Forbidden: administrator privileges are required.".into());
         }
@@ -72,11 +82,20 @@ impl SessionStore {
     }
 
     pub fn require_self_or_admin(&self, token: &str, target_user_id: &str) -> Result<Session, String> {
-        let session = self.get_session(token)?;
+        let session = self.get_active_session(token)?;
         if !session.is_admin() && session.user_id != target_user_id {
             return Err("Forbidden: you can only access your own records.".into());
         }
         Ok(session)
+    }
+
+    pub fn clear_must_change_password(&self, user_id: &str) {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for s in map.values_mut() {
+            if s.user_id == user_id {
+                s.must_change_password = false;
+            }
+        }
     }
 
     pub fn revoke_session(&self, token: &str) {
@@ -165,6 +184,7 @@ mod tests {
             email: format!("{}@examforge.local", username),
             role: role.to_string(),
             is_active: true,
+            must_change_password: false,
             created_at: "2026-01-01T00:00:00Z".to_string(),
         }
     }

@@ -34,6 +34,21 @@ fn logout(state: State<AppState>, token: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn change_own_password(
+    state: State<AppState>,
+    token: String,
+    current_password: String,
+    new_password: String,
+) -> Result<User, String> {
+    let session = state.sessions.get_session(&token)?;
+    let user = state
+        .db
+        .change_own_password(&session.user_id, &current_password, &new_password)?;
+    state.sessions.clear_must_change_password(&session.user_id);
+    Ok(user)
+}
+
+#[tauri::command]
 fn list_users(state: State<AppState>, token: String) -> Result<Vec<User>, String> {
     state.sessions.require_admin(&token)?;
     state.db.list_users()
@@ -119,7 +134,7 @@ fn list_tests(
     published_only: bool,
     user_id: Option<String>,
 ) -> Result<Vec<TestSummary>, String> {
-    let session = state.sessions.get_session(&token)?;
+    let session = state.sessions.get_active_session(&token)?;
     let (effective_published_only, effective_user_id) = if session.is_admin() {
         (published_only, user_id)
     } else {
@@ -136,7 +151,7 @@ fn get_test_detail(
     token: String,
     test_id: String,
 ) -> Result<TestDetail, String> {
-    let session = state.sessions.get_session(&token)?;
+    let session = state.sessions.get_active_session(&token)?;
     let detail = state.db.get_test_detail(&test_id)?;
     if !session.is_admin() && detail.summary.status != "published" {
         return Err("Forbidden: this exam is not published.".into());
@@ -191,7 +206,7 @@ fn submit_attempt(
     token: String,
     mut req: SubmitAttemptRequest,
 ) -> Result<AttemptDetail, String> {
-    let session = state.sessions.get_session(&token)?;
+    let session = state.sessions.get_active_session(&token)?;
     if !session.is_admin() {
         let test = state.db.get_test_detail(&req.test_id)?;
         if test.summary.status != "published" {
@@ -209,7 +224,7 @@ fn list_attempts(
     user_id: Option<String>,
     test_id: Option<String>,
 ) -> Result<Vec<AttemptSummary>, String> {
-    let session = state.sessions.get_session(&token)?;
+    let session = state.sessions.get_active_session(&token)?;
     let effective_user_id = if session.is_admin() {
         user_id
     } else {
@@ -226,12 +241,11 @@ fn get_attempt_detail(
     token: String,
     attempt_id: String,
 ) -> Result<AttemptDetail, String> {
-    let session = state.sessions.get_session(&token)?;
+    let _session = state.sessions.get_active_session(&token)?;
     let detail = state.db.get_attempt_detail(&attempt_id)?;
     state
         .sessions
         .require_self_or_admin(&token, &detail.summary.user_id)?;
-    let _ = session;
     Ok(detail)
 }
 
@@ -290,6 +304,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             login,
             logout,
+            change_own_password,
             list_users,
             create_user,
             update_user,

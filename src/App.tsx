@@ -14,6 +14,7 @@ import {
 import { api } from "./api";
 import type { AttemptDetail, TestDetail, User } from "./types";
 import { LoginScreen } from "./components/LoginScreen";
+import { ForcePasswordChangeModal } from "./components/ForcePasswordChangeModal";
 import { AdminDashboard } from "./components/AdminDashboard";
 import { TestBuilder } from "./components/TestBuilder";
 import { TestCatalog } from "./components/TestCatalog";
@@ -66,6 +67,19 @@ export default function App() {
 
   if (!user) {
     return <LoginScreen onLogin={handleLogin} />;
+  }
+
+  if (user.mustChangePassword) {
+    return (
+      <ForcePasswordChangeModal
+        user={user}
+        onChanged={(updated) => {
+          setUser(updated);
+          showToast("Password updated successfully.");
+        }}
+        onLogout={handleLogout}
+      />
+    );
   }
 
   const isAdmin = user.role === "admin";
