@@ -10,6 +10,11 @@ export interface User {
   createdAt: string;
 }
 
+export interface AuthSessionResponse {
+  token: string;
+  user: User;
+}
+
 export interface CreateUserRequest {
   username: string;
   fullName: string;

@@ -46,6 +46,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    void api.logout();
     setUser(null);
     setActiveExam(null);
     setActiveAttempt(null);

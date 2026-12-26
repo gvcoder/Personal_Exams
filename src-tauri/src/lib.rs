@@ -4,6 +4,7 @@ mod db;
 mod doc_parser;
 mod models;
 
+use auth::SessionStore;
 use db::Database;
 use models::*;
 use std::sync::Arc;
@@ -11,43 +12,91 @@ use tauri::{Manager, State};
 
 struct AppState {
     db: Arc<Database>,
+    sessions: Arc<SessionStore>,
 }
 
 #[tauri::command]
-fn login(state: State<AppState>, username: String, password: String) -> Result<User, String> {
-    state.db.login(&username, &password)
+fn login(
+    state: State<AppState>,
+    username: String,
+    password: String,
+) -> Result<AuthSessionResponse, String> {
+    let user = state.db.login(&username, &password)?;
+    let token = state.sessions.create_session(&user);
+    Ok(AuthSessionResponse { token, user })
 }
 
 #[tauri::command]
-fn list_users(state: State<AppState>) -> Result<Vec<User>, String> {
+fn logout(state: State<AppState>, token: String) -> Result<(), String> {
+    state.sessions.revoke_session(&token);
+    Ok(())
+}
+
+#[tauri::command]
+fn list_users(state: State<AppState>, token: String) -> Result<Vec<User>, String> {
+    state.sessions.require_admin(&token)?;
     state.db.list_users()
 }
 
 #[tauri::command]
-fn create_user(state: State<AppState>, req: CreateUserRequest) -> Result<User, String> {
+fn create_user(
+    state: State<AppState>,
+    token: String,
+    req: CreateUserRequest,
+) -> Result<User, String> {
+    state.sessions.require_admin(&token)?;
     state.db.create_user(req)
 }
 
 #[tauri::command]
-fn update_user(state: State<AppState>, req: UpdateUserRequest) -> Result<User, String> {
-    state.db.update_user(req)
+fn update_user(
+    state: State<AppState>,
+    token: String,
+    req: UpdateUserRequest,
+) -> Result<User, String> {
+    state.sessions.require_admin(&token)?;
+    let target_id = req.id.clone();
+    let updated = state.db.update_user(req)?;
+    if !updated.is_active {
+        state.sessions.revoke_user_sessions(&target_id);
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
-fn delete_user(state: State<AppState>, user_id: String) -> Result<(), String> {
-    state.db.delete_user(&user_id)
+fn delete_user(
+    state: State<AppState>,
+    token: String,
+    user_id: String,
+) -> Result<(), String> {
+    let session = state.sessions.require_admin(&token)?;
+    if session.user_id == user_id {
+        return Err("You cannot delete your own active administrator account.".into());
+    }
+    state.db.delete_user(&user_id)?;
+    state.sessions.revoke_user_sessions(&user_id);
+    Ok(())
 }
 
 #[tauri::command]
-fn extract_document_text(file_name: String, base64_data: String) -> Result<ExtractedDocument, String> {
+fn extract_document_text(
+    state: State<AppState>,
+    token: String,
+    file_name: String,
+    base64_data: String,
+) -> Result<ExtractedDocument, String> {
+    state.sessions.require_admin(&token)?;
     doc_parser::extract_document(&file_name, &base64_data)
 }
 
 #[tauri::command]
 async fn generate_test(
     state: State<'_, AppState>,
-    req: GenerateTestRequest,
+    token: String,
+    mut req: GenerateTestRequest,
 ) -> Result<GeneratedTestResponse, String> {
+    let session = state.sessions.require_admin(&token)?;
+    req.created_by = session.user_id;
     if req.title.trim().is_empty() {
         return Err("Please enter a test title.".into());
     }
@@ -65,76 +114,158 @@ async fn generate_test(
 #[tauri::command]
 fn list_tests(
     state: State<AppState>,
+    token: String,
     published_only: bool,
     user_id: Option<String>,
 ) -> Result<Vec<TestSummary>, String> {
-    state.db.list_tests(published_only, user_id.as_deref())
+    let session = state.sessions.get_session(&token)?;
+    let (effective_published_only, effective_user_id) = if session.is_admin() {
+        (published_only, user_id)
+    } else {
+        (true, Some(session.user_id))
+    };
+    state
+        .db
+        .list_tests(effective_published_only, effective_user_id.as_deref())
 }
 
 #[tauri::command]
-fn get_test_detail(state: State<AppState>, test_id: String) -> Result<TestDetail, String> {
-    state.db.get_test_detail(&test_id)
+fn get_test_detail(
+    state: State<AppState>,
+    token: String,
+    test_id: String,
+) -> Result<TestDetail, String> {
+    let session = state.sessions.get_session(&token)?;
+    let detail = state.db.get_test_detail(&test_id)?;
+    if !session.is_admin() && detail.summary.status != "published" {
+        return Err("Forbidden: this exam is not published.".into());
+    }
+    Ok(detail)
 }
 
 #[tauri::command]
-fn update_test_status(state: State<AppState>, test_id: String, status: String) -> Result<(), String> {
+fn update_test_status(
+    state: State<AppState>,
+    token: String,
+    test_id: String,
+    status: String,
+) -> Result<(), String> {
+    state.sessions.require_admin(&token)?;
     state.db.update_test_status(&test_id, &status)
 }
 
 #[tauri::command]
-fn delete_test(state: State<AppState>, test_id: String) -> Result<(), String> {
+fn delete_test(
+    state: State<AppState>,
+    token: String,
+    test_id: String,
+) -> Result<(), String> {
+    state.sessions.require_admin(&token)?;
     state.db.delete_test(&test_id)
 }
 
 #[tauri::command]
-fn update_question(state: State<AppState>, req: UpdateQuestionRequest) -> Result<Question, String> {
+fn update_question(
+    state: State<AppState>,
+    token: String,
+    req: UpdateQuestionRequest,
+) -> Result<Question, String> {
+    state.sessions.require_admin(&token)?;
     state.db.update_question(req)
 }
 
 #[tauri::command]
-fn delete_question(state: State<AppState>, question_id: String) -> Result<(), String> {
+fn delete_question(
+    state: State<AppState>,
+    token: String,
+    question_id: String,
+) -> Result<(), String> {
+    state.sessions.require_admin(&token)?;
     state.db.delete_question(&question_id)
 }
 
 #[tauri::command]
-fn submit_attempt(state: State<AppState>, req: SubmitAttemptRequest) -> Result<AttemptDetail, String> {
+fn submit_attempt(
+    state: State<AppState>,
+    token: String,
+    mut req: SubmitAttemptRequest,
+) -> Result<AttemptDetail, String> {
+    let session = state.sessions.get_session(&token)?;
+    if !session.is_admin() {
+        let test = state.db.get_test_detail(&req.test_id)?;
+        if test.summary.status != "published" {
+            return Err("Forbidden: cannot submit an attempt for an unpublished exam.".into());
+        }
+        req.user_id = session.user_id;
+    }
     state.db.submit_attempt(req)
 }
 
 #[tauri::command]
 fn list_attempts(
     state: State<AppState>,
+    token: String,
     user_id: Option<String>,
     test_id: Option<String>,
 ) -> Result<Vec<AttemptSummary>, String> {
-    state.db.list_attempts(user_id.as_deref(), test_id.as_deref())
+    let session = state.sessions.get_session(&token)?;
+    let effective_user_id = if session.is_admin() {
+        user_id
+    } else {
+        Some(session.user_id)
+    };
+    state
+        .db
+        .list_attempts(effective_user_id.as_deref(), test_id.as_deref())
 }
 
 #[tauri::command]
-fn get_attempt_detail(state: State<AppState>, attempt_id: String) -> Result<AttemptDetail, String> {
-    state.db.get_attempt_detail(&attempt_id)
+fn get_attempt_detail(
+    state: State<AppState>,
+    token: String,
+    attempt_id: String,
+) -> Result<AttemptDetail, String> {
+    let session = state.sessions.get_session(&token)?;
+    let detail = state.db.get_attempt_detail(&attempt_id)?;
+    state
+        .sessions
+        .require_self_or_admin(&token, &detail.summary.user_id)?;
+    let _ = session;
+    Ok(detail)
 }
 
 #[tauri::command]
 fn get_leaderboard(
     state: State<AppState>,
+    token: String,
     test_id: Option<String>,
 ) -> Result<Vec<LeaderboardEntry>, String> {
+    state.sessions.require_admin(&token)?;
     state.db.get_leaderboard(test_id.as_deref())
 }
 
 #[tauri::command]
-fn get_dashboard_stats(state: State<AppState>) -> Result<DashboardStats, String> {
+fn get_dashboard_stats(
+    state: State<AppState>,
+    token: String,
+) -> Result<DashboardStats, String> {
+    state.sessions.require_admin(&token)?;
     state.db.get_dashboard_stats()
 }
 
 #[tauri::command]
-fn get_settings(state: State<AppState>) -> Result<AppSettings, String> {
+fn get_settings(state: State<AppState>, token: String) -> Result<AppSettings, String> {
+    state.sessions.require_admin(&token)?;
     state.db.get_settings()
 }
 
 #[tauri::command]
-fn save_settings(state: State<AppState>, settings: AppSettings) -> Result<AppSettings, String> {
+fn save_settings(
+    state: State<AppState>,
+    token: String,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    state.sessions.require_admin(&token)?;
     state.db.save_settings(&settings)
 }
 
@@ -149,11 +280,15 @@ pub fn run() {
             let db_path = app_dir.join("examforge.db");
             let db = Database::open(db_path)
                 .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
-            app.manage(AppState { db: Arc::new(db) });
+            app.manage(AppState {
+                db: Arc::new(db),
+                sessions: Arc::new(SessionStore::new()),
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             login,
+            logout,
             list_users,
             create_user,
             update_user,

@@ -3,6 +3,7 @@ import type {
   AppSettings,
   AttemptDetail,
   AttemptSummary,
+  AuthSessionResponse,
   CreateUserRequest,
   DashboardStats,
   ExtractedDocument,
@@ -18,58 +19,96 @@ import type {
   User,
 } from "./types";
 
-export const api = {
-  login: (username: string, password: string) =>
-    invoke<User>("login", { username, password }),
+let sessionToken: string | null = null;
 
-  listUsers: () => invoke<User[]>("list_users"),
-  createUser: (req: CreateUserRequest) => invoke<User>("create_user", { req }),
-  updateUser: (req: UpdateUserRequest) => invoke<User>("update_user", { req }),
-  deleteUser: (userId: string) => invoke<void>("delete_user", { userId }),
+function requireToken(): string {
+  return sessionToken ?? "";
+}
+
+export const api = {
+  login: async (username: string, password: string): Promise<User> => {
+    const res = await invoke<AuthSessionResponse>("login", { username, password });
+    sessionToken = res.token;
+    return res.user;
+  },
+
+  logout: async (): Promise<void> => {
+    const tok = sessionToken;
+    sessionToken = null;
+    if (tok) {
+      await invoke<void>("logout", { token: tok }).catch(() => {});
+    }
+  },
+
+  listUsers: () => invoke<User[]>("list_users", { token: requireToken() }),
+  createUser: (req: CreateUserRequest) =>
+    invoke<User>("create_user", { token: requireToken(), req }),
+  updateUser: (req: UpdateUserRequest) =>
+    invoke<User>("update_user", { token: requireToken(), req }),
+  deleteUser: (userId: string) =>
+    invoke<void>("delete_user", { token: requireToken(), userId }),
 
   extractDocumentText: (fileName: string, base64Data: string) =>
-    invoke<ExtractedDocument>("extract_document_text", { fileName, base64Data }),
+    invoke<ExtractedDocument>("extract_document_text", {
+      token: requireToken(),
+      fileName,
+      base64Data,
+    }),
 
   generateTest: (req: GenerateTestRequest) =>
-    invoke<GeneratedTestResponse>("generate_test", { req }),
+    invoke<GeneratedTestResponse>("generate_test", { token: requireToken(), req }),
 
   listTests: (publishedOnly: boolean, userId?: string) =>
-    invoke<TestSummary[]>("list_tests", { publishedOnly, userId: userId ?? null }),
+    invoke<TestSummary[]>("list_tests", {
+      token: requireToken(),
+      publishedOnly,
+      userId: userId ?? null,
+    }),
 
   getTestDetail: (testId: string) =>
-    invoke<TestDetail>("get_test_detail", { testId }),
+    invoke<TestDetail>("get_test_detail", { token: requireToken(), testId }),
 
   updateTestStatus: (testId: string, status: "draft" | "published") =>
-    invoke<void>("update_test_status", { testId, status }),
+    invoke<void>("update_test_status", { token: requireToken(), testId, status }),
 
-  deleteTest: (testId: string) => invoke<void>("delete_test", { testId }),
+  deleteTest: (testId: string) =>
+    invoke<void>("delete_test", { token: requireToken(), testId }),
 
   updateQuestion: (req: UpdateQuestionRequest) =>
-    invoke<Question>("update_question", { req }),
+    invoke<Question>("update_question", { token: requireToken(), req }),
 
   deleteQuestion: (questionId: string) =>
-    invoke<void>("delete_question", { questionId }),
+    invoke<void>("delete_question", { token: requireToken(), questionId }),
 
   submitAttempt: (req: SubmitAttemptRequest) =>
-    invoke<AttemptDetail>("submit_attempt", { req }),
+    invoke<AttemptDetail>("submit_attempt", { token: requireToken(), req }),
 
   listAttempts: (userId?: string, testId?: string) =>
     invoke<AttemptSummary[]>("list_attempts", {
+      token: requireToken(),
       userId: userId ?? null,
       testId: testId ?? null,
     }),
 
   getAttemptDetail: (attemptId: string) =>
-    invoke<AttemptDetail>("get_attempt_detail", { attemptId }),
+    invoke<AttemptDetail>("get_attempt_detail", {
+      token: requireToken(),
+      attemptId,
+    }),
 
   getLeaderboard: (testId?: string) =>
-    invoke<LeaderboardEntry[]>("get_leaderboard", { testId: testId ?? null }),
+    invoke<LeaderboardEntry[]>("get_leaderboard", {
+      token: requireToken(),
+      testId: testId ?? null,
+    }),
 
-  getDashboardStats: () => invoke<DashboardStats>("get_dashboard_stats"),
+  getDashboardStats: () =>
+    invoke<DashboardStats>("get_dashboard_stats", { token: requireToken() }),
 
-  getSettings: () => invoke<AppSettings>("get_settings"),
+  getSettings: () =>
+    invoke<AppSettings>("get_settings", { token: requireToken() }),
   saveSettings: (settings: AppSettings) =>
-    invoke<AppSettings>("save_settings", { settings }),
+    invoke<AppSettings>("save_settings", { token: requireToken(), settings }),
 };
 
 export function formatDuration(seconds: number): string {
