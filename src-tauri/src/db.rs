@@ -1,5 +1,6 @@
 use crate::auth::{hash_password, needs_rehash, verify_password};
 use crate::models::*;
+use crate::secrets;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
 use std::path::PathBuf;
@@ -1258,10 +1259,27 @@ impl Database {
                 .flatten()
                 .unwrap_or_else(|| default.to_string())
         };
+
+        // One-time migration: move any legacy plaintext API key from SQLite into the OS keyring.
+        let legacy_key = get_val("api_key", "");
+        let api_key = if !legacy_key.trim().is_empty() {
+            if secrets::save_api_key(&legacy_key).is_ok() {
+                let _ = conn.execute(
+                    "UPDATE settings SET value = '' WHERE key = 'api_key'",
+                    [],
+                );
+                legacy_key
+            } else {
+                legacy_key
+            }
+        } else {
+            secrets::load_api_key().unwrap_or_default()
+        };
+
         Ok(AppSettings {
             ai_provider: get_val("ai_provider", "local"),
             api_base_url: get_val("api_base_url", "https://api.openai.com/v1"),
-            api_key: get_val("api_key", ""),
+            api_key,
             model_name: get_val("model_name", "gpt-4o-mini"),
             default_passing_score: get_val("default_passing_score", "70").parse().unwrap_or(70.0),
             db_path: self.path.to_string_lossy().to_string(),
@@ -1273,7 +1291,6 @@ impl Database {
         let pairs = [
             ("ai_provider", s.ai_provider.as_str()),
             ("api_base_url", s.api_base_url.as_str()),
-            ("api_key", s.api_key.as_str()),
             ("model_name", s.model_name.as_str()),
         ];
         for (k, v) in pairs {
@@ -1284,6 +1301,14 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         }
+        // Store API key in the OS credential store rather than plaintext SQLite.
+        secrets::save_api_key(&s.api_key)?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('api_key', '')
+             ON CONFLICT(key) DO UPDATE SET value = ''",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
         let pass_str = format!("{}", s.default_passing_score.clamp(1.0, 100.0));
         conn.execute(
             "INSERT INTO settings (key, value) VALUES ('default_passing_score', ?1)

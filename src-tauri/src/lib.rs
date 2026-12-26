@@ -3,6 +3,7 @@ mod auth;
 mod db;
 mod doc_parser;
 mod models;
+mod secrets;
 
 use auth::SessionStore;
 use db::Database;

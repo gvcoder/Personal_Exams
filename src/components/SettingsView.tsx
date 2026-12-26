@@ -87,7 +87,7 @@ export const SettingsView: React.FC<Props> = ({ onToast }) => {
                 />
               </div>
               <div className="field">
-                <label>API Key (stored locally in SQLite)</label>
+                <label>API Key (stored in OS Keyring, never in SQLite)</label>
                 <input
                   className="input"
                   type="password"
