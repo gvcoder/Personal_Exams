@@ -1,4 +1,4 @@
-use crate::auth::{hash_password, verify_password};
+use crate::auth::{hash_password, needs_rehash, verify_password};
 use crate::models::*;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
@@ -436,6 +436,14 @@ impl Database {
         }
         if !verify_password(password, &hash) {
             return Err("Invalid username or password.".into());
+        }
+        // Transparently upgrade legacy SHA-256 hashes to Argon2id on successful sign-in.
+        if needs_rehash(&hash) {
+            let upgraded = hash_password(password);
+            let _ = conn.execute(
+                "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                params![upgraded, user.id],
+            );
         }
         Ok(user)
     }

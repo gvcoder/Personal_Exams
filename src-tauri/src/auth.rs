@@ -1,4 +1,6 @@
 use crate::models::User;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -88,15 +90,36 @@ impl SessionStore {
     }
 }
 
-/// Generates a random salt and computes SHA-256 hash stored as `salt:hex`.
+/// Hashes a password with Argon2id (PHC string format: `$argon2id$...`).
 pub fn hash_password(password: &str) -> String {
-    let salt = Uuid::new_v4().simple().to_string();
-    let hash = compute_hash(&salt, password);
-    format!("{}:{}", salt, hash)
+    let salt_bytes = Uuid::new_v4();
+    let salt = SaltString::encode_b64(salt_bytes.as_bytes())
+        .expect("UUID bytes are always valid base64 salt length");
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .expect("Argon2id hashing failed")
+        .to_string()
 }
 
-/// Verifies a plaintext password against a stored `salt:hex` value using constant-time equality.
+/// Returns true when a stored hash uses a legacy format (pre-Argon2id) and should be upgraded on login.
+pub fn needs_rehash(stored: &str) -> bool {
+    !stored.starts_with("$argon2id$")
+}
+
+/// Verifies a plaintext password against an Argon2id PHC hash or legacy `salt:hex` SHA-256 hash.
 pub fn verify_password(password: &str, stored: &str) -> bool {
+    if stored.starts_with("$argon2") {
+        let Ok(parsed) = PasswordHash::new(stored) else {
+            return false;
+        };
+        return Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok();
+    }
+    verify_legacy_sha256(password, stored)
+}
+
+fn verify_legacy_sha256(password: &str, stored: &str) -> bool {
     let mut parts = stored.splitn(2, ':');
     let Some(salt) = parts.next() else {
         return false;
@@ -104,7 +127,7 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
     let Some(expected_hex) = parts.next() else {
         return false;
     };
-    let actual_hex = compute_hash(salt, password);
+    let actual_hex = compute_legacy_sha256(salt, password);
     if actual_hex.len() != expected_hex.len() {
         return false;
     }
@@ -115,12 +138,11 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
     diff == 0
 }
 
-fn compute_hash(salt: &str, password: &str) -> String {
+fn compute_legacy_sha256(salt: &str, password: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(salt.as_bytes());
     hasher.update(b"::");
     hasher.update(password.as_bytes());
-    // Stretch modestly with 1000 rounds to slow offline guessing while keeping zero extra crate deps.
     let mut digest = hasher.finalize();
     for _ in 0..1000 {
         let mut h = Sha256::new();
@@ -150,9 +172,20 @@ mod tests {
     #[test]
     fn password_hash_roundtrip() {
         let h = hash_password("s3cr3t!");
+        assert!(h.starts_with("$argon2id$"), "expected argon2id hash, got {}", h);
+        assert!(!needs_rehash(&h));
         assert!(verify_password("s3cr3t!", &h));
         assert!(!verify_password("wrong", &h));
         assert!(!verify_password("s3cr3t!", "malformed"));
+    }
+
+    #[test]
+    fn legacy_sha256_verifies_and_flags_rehash() {
+        let salt = "deadbeef1234";
+        let legacy = format!("{}:{}", salt, compute_legacy_sha256(salt, "oldpass"));
+        assert!(needs_rehash(&legacy));
+        assert!(verify_password("oldpass", &legacy));
+        assert!(!verify_password("wrongpass", &legacy));
     }
 
     #[test]
