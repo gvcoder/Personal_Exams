@@ -1,6 +1,6 @@
 import React, { useState } from "react";
-import { ArrowLeft, CheckCircle2, XCircle, Clock, Flag } from "lucide-react";
-import { formatDate, formatDuration } from "../api";
+import { ArrowLeft, CheckCircle2, XCircle, Clock, Flag, Download } from "lucide-react";
+import { downloadCsv, formatDate, formatDuration } from "../api";
 import type { AttemptDetail } from "../types";
 
 interface Props {
@@ -36,9 +36,34 @@ export const ResultsReview: React.FC<Props> = ({ attempt, onBack }) => {
             Candidate: <strong>{s.userFullName}</strong> (@{s.username}) · Submitted {formatDate(s.submittedAt)}
           </p>
         </div>
-        <button className="btn btn-secondary" onClick={onBack}>
-          <ArrowLeft size={15} /> Back
-        </button>
+        <div className="flex-row">
+          <button
+            className="btn btn-secondary"
+            onClick={() =>
+              downloadCsv(
+                `examforge_result_${s.username}_${s.id.slice(0, 8)}.csv`,
+                ["Rank", "Type", "Complexity", "Topic", "Question", "Selected Answer", "Correct Answer", "Is Correct", "Flagged", "Explanation"],
+                attempt.answers.map((item) => [
+                  item.question.rankOrder,
+                  item.question.qType,
+                  item.question.complexity,
+                  item.question.topic,
+                  item.question.prompt,
+                  item.selectedIndex !== null ? item.question.options[item.selectedIndex] ?? "" : "(Unanswered)",
+                  item.question.options[item.question.correctIndex] ?? "",
+                  item.isCorrect ? "Yes" : "No",
+                  item.flagged ? "Yes" : "No",
+                  item.question.explanation,
+                ])
+              )
+            }
+          >
+            <Download size={15} /> Export CSV
+          </button>
+          <button className="btn btn-secondary" onClick={onBack}>
+            <ArrowLeft size={15} /> Back
+          </button>
+        </div>
       </div>
 
       <div className="kpi-grid">

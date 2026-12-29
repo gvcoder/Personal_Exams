@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Play, Plus, Eye, Globe, Trash2, Clock, Award, Sparkles } from "lucide-react";
-import { api, formatDate } from "../api";
-import type { TestDetail, TestSummary, User } from "../types";
+import { api, formatDate, formatDuration } from "../api";
+import type { InProgressAttempt, TestDetail, TestSummary, User } from "../types";
 
 interface Props {
   user: User;
@@ -20,18 +20,39 @@ export const TestCatalog: React.FC<Props> = ({
 }) => {
   const isAdmin = user.role === "admin";
   const [tests, setTests] = useState<TestSummary[]>([]);
+  const [inProgress, setInProgress] = useState<Record<string, InProgressAttempt>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const load = async () => {
     setLoading(true);
     try {
-      const list = await api.listTests(!isAdmin, isAdmin ? undefined : user.id);
+      const [list, savedList] = await Promise.all([
+        api.listTests(!isAdmin, isAdmin ? undefined : user.id),
+        api.listInProgressAttempts().catch(() => [] as InProgressAttempt[]),
+      ]);
       setTests(list);
+      const map: Record<string, InProgressAttempt> = {};
+      for (const s of savedList) map[s.testId] = s;
+      setInProgress(map);
     } catch (e) {
       setError(String(e));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleDiscardProgress = async (testId: string) => {
+    try {
+      await api.discardExamProgress(testId);
+      setInProgress((prev) => {
+        const next = { ...prev };
+        delete next[testId];
+        return next;
+      });
+      onToast("Saved exam progress discarded.");
+    } catch (e) {
+      setError(String(e));
     }
   };
 
@@ -185,10 +206,19 @@ export const TestCatalog: React.FC<Props> = ({
         </div>
       ) : (
         <div className="grid-2">
-          {tests.map((t) => (
+          {tests.map((t) => {
+            const saved = inProgress[t.id];
+            return (
             <div key={t.id} className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div className="flex-between">
-                <span className="badge badge-blue">{t.examStyle}</span>
+                <div className="flex-row" style={{ gap: 6 }}>
+                  <span className="badge badge-blue">{t.examStyle}</span>
+                  {saved && (
+                    <span className="badge badge-amber">
+                      In Progress · {saved.answeredCount}/{t.questionCount}
+                    </span>
+                  )}
+                </div>
                 <span className={`badge ${
                   t.complexity === "high" ? "badge-red" : t.complexity === "low" ? "badge-slate" : "badge-amber"
                 }`}>
@@ -205,7 +235,10 @@ export const TestCatalog: React.FC<Props> = ({
               </div>
               <div className="flex-between" style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
                 <span><strong>{t.questionCount}</strong> questions ({t.scenarioCount} scenario · {t.definitionCount} def/abbr)</span>
-                <span className="flex-row" style={{ gap: 4 }}><Clock size={13} /> {t.timeLimitMinutes} min</span>
+                <span className="flex-row" style={{ gap: 4 }}>
+                  <Clock size={13} />
+                  {saved ? `${formatDuration(saved.remainingSeconds)} left` : `${t.timeLimitMinutes} min`}
+                </span>
               </div>
               <div className="flex-between" style={{ marginTop: "auto", paddingTop: 10, borderTop: "1px solid var(--border)" }}>
                 <span style={{ fontSize: 12.5 }}>
@@ -217,12 +250,23 @@ export const TestCatalog: React.FC<Props> = ({
                     <span className="muted">Pass mark: {t.passingScore}%</span>
                   )}
                 </span>
-                <button className="btn btn-primary" onClick={() => handleStart(t.id)}>
-                  <Play size={14} /> {t.bestUserScore !== null ? "Retake Exam" : "Start Exam"}
-                </button>
+                <div className="flex-row" style={{ gap: 8 }}>
+                  {saved && (
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => handleDiscardProgress(t.id)}
+                    >
+                      Discard
+                    </button>
+                  )}
+                  <button className="btn btn-primary" onClick={() => handleStart(t.id)}>
+                    <Play size={14} /> {saved ? "Resume Exam" : t.bestUserScore !== null ? "Retake Exam" : "Start Exam"}
+                  </button>
+                </div>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

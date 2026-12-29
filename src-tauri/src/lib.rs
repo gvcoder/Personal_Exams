@@ -284,6 +284,69 @@ fn save_settings(
     state.db.save_settings(&settings)
 }
 
+#[tauri::command]
+fn save_exam_progress(
+    state: State<AppState>,
+    token: String,
+    req: SaveExamProgressRequest,
+) -> Result<InProgressAttempt, String> {
+    let session = state.sessions.get_active_session(&token)?;
+    state.db.save_exam_progress(&session.user_id, &req)
+}
+
+#[tauri::command]
+fn get_exam_progress(
+    state: State<AppState>,
+    token: String,
+    test_id: String,
+) -> Result<Option<InProgressAttempt>, String> {
+    let session = state.sessions.get_active_session(&token)?;
+    state.db.get_exam_progress(&session.user_id, &test_id)
+}
+
+#[tauri::command]
+fn list_in_progress_attempts(
+    state: State<AppState>,
+    token: String,
+) -> Result<Vec<InProgressAttempt>, String> {
+    let session = state.sessions.get_active_session(&token)?;
+    state.db.list_in_progress_attempts(&session.user_id)
+}
+
+#[tauri::command]
+fn discard_exam_progress(
+    state: State<AppState>,
+    token: String,
+    test_id: String,
+) -> Result<(), String> {
+    let session = state.sessions.get_active_session(&token)?;
+    state.db.discard_exam_progress(&session.user_id, &test_id)
+}
+
+#[tauri::command]
+fn create_db_backup(state: State<AppState>, token: String) -> Result<BackupInfo, String> {
+    state.sessions.require_admin(&token)?;
+    state.db.create_db_backup("examforge_backup")
+}
+
+#[tauri::command]
+fn list_db_backups(state: State<AppState>, token: String) -> Result<Vec<BackupInfo>, String> {
+    state.sessions.require_admin(&token)?;
+    state.db.list_db_backups()
+}
+
+#[tauri::command]
+fn restore_db_backup(
+    state: State<AppState>,
+    token: String,
+    file_name: String,
+) -> Result<BackupInfo, String> {
+    state.sessions.require_admin(&token)?;
+    let safety = state.db.restore_db_backup(&file_name)?;
+    // Force clean re-authentication after replacing the database
+    Ok(safety)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -324,6 +387,13 @@ pub fn run() {
             get_dashboard_stats,
             get_settings,
             save_settings,
+            save_exam_progress,
+            get_exam_progress,
+            list_in_progress_attempts,
+            discard_exam_progress,
+            create_db_backup,
+            list_db_backups,
+            restore_db_backup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ExamForge desktop application");

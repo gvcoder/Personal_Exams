@@ -215,3 +215,30 @@ export interface ExtractedDocument {
   wordCount: number;
   text: string;
 }
+
+export interface SaveExamProgressRequest {
+  testId: string;
+  currentIndex: number;
+  remainingSeconds: number;
+  answersJson: string;
+  flaggedJson: string;
+}
+
+export interface InProgressAttempt {
+  testId: string;
+  testTitle: string;
+  totalQuestions: number;
+  answeredCount: number;
+  currentIndex: number;
+  remainingSeconds: number;
+  answersJson: string;
+  flaggedJson: string;
+  updatedAt: string;
+}
+
+export interface BackupInfo {
+  fileName: string;
+  path: string;
+  sizeBytes: number;
+  createdAt: string;
+}

@@ -250,3 +250,36 @@ pub struct ExtractedDocument {
     pub word_count: usize,
     pub text: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveExamProgressRequest {
+    pub test_id: String,
+    pub current_index: i32,
+    pub remaining_seconds: i32,
+    pub answers_json: String,
+    pub flagged_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InProgressAttempt {
+    pub test_id: String,
+    pub test_title: String,
+    pub total_questions: i32,
+    pub answered_count: i32,
+    pub current_index: i32,
+    pub remaining_seconds: i32,
+    pub answers_json: String,
+    pub flagged_json: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupInfo {
+    pub file_name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub created_at: String,
+}

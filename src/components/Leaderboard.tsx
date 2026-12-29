@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Trophy, Clock, Target } from "lucide-react";
-import { api, formatDate, formatDuration } from "../api";
+import { Trophy, Clock, Target, Download } from "lucide-react";
+import { api, downloadCsv, formatDate, formatDuration } from "../api";
 import type { AttemptSummary, LeaderboardEntry, TestSummary } from "../types";
 
 interface Props {
@@ -68,7 +68,34 @@ export const Leaderboard: React.FC<Props> = ({ onInspectAttempt }) => {
       <div className="card" style={{ marginBottom: 20 }}>
         <div className="card-header">
           <h3 className="card-title"><Trophy size={16} color="#d97706" /> Candidate Rankings</h3>
-          <span className="muted" style={{ fontSize: 12.5 }}>{entries.length} ranked candidate(s)</span>
+          <div className="flex-row">
+            <span className="muted" style={{ fontSize: 12.5 }}>{entries.length} ranked candidate(s)</span>
+            <button
+              className="btn btn-secondary btn-sm"
+              disabled={entries.length === 0}
+              onClick={() =>
+                downloadCsv(
+                  "examforge_leaderboard.csv",
+                  ["Rank", "Full Name", "Username", "Avg Score (%)", "Best Score (%)", "Passed", "Tests Taken", "Scenario Accuracy (%)", "Def/Abbr Accuracy (%)", "Avg Time (s)", "Last Attempt"],
+                  entries.map((e) => [
+                    e.rank,
+                    e.fullName,
+                    e.username,
+                    e.avgScore.toFixed(1),
+                    e.bestScore.toFixed(1),
+                    e.passedCount,
+                    e.testsTaken,
+                    e.scenarioAccuracy.toFixed(1),
+                    e.definitionAccuracy.toFixed(1),
+                    e.avgDurationSeconds,
+                    e.lastAttemptAt,
+                  ])
+                )
+              }
+            >
+              <Download size={13} /> Export CSV
+            </button>
+          </div>
         </div>
 
         {loading ? (
@@ -135,7 +162,37 @@ export const Leaderboard: React.FC<Props> = ({ onInspectAttempt }) => {
       <div className="card">
         <div className="card-header">
           <h3 className="card-title">Stored Attempt Records</h3>
-          <span className="muted" style={{ fontSize: 12.5 }}>{attempts.length} record(s)</span>
+          <div className="flex-row">
+            <span className="muted" style={{ fontSize: 12.5 }}>{attempts.length} record(s)</span>
+            <button
+              className="btn btn-secondary btn-sm"
+              disabled={attempts.length === 0}
+              onClick={() =>
+                downloadCsv(
+                  "examforge_attempts.csv",
+                  ["Candidate", "Username", "Exam", "Style", "Correct", "Total", "Score (%)", "Passed", "Scenario Correct", "Scenario Total", "Def Correct", "Def Total", "Duration (s)", "Submitted At"],
+                  attempts.map((a) => [
+                    a.userFullName,
+                    a.username,
+                    a.testTitle,
+                    a.examStyle,
+                    a.correctCount,
+                    a.totalQuestions,
+                    a.scorePercent.toFixed(1),
+                    a.passed ? "PASS" : "FAIL",
+                    a.scenarioCorrect,
+                    a.scenarioTotal,
+                    a.definitionCorrect,
+                    a.definitionTotal,
+                    a.durationSeconds,
+                    a.submittedAt,
+                  ])
+                )
+              }
+            >
+              <Download size={13} /> Export CSV
+            </button>
+          </div>
         </div>
         {attempts.length === 0 ? (
           <div className="empty-state">No attempts found.</div>

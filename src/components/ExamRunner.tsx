@@ -20,12 +20,85 @@ export const ExamRunner: React.FC<Props> = ({ test, user, onComplete, onExit }) 
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [hydrated, setHydrated] = useState(false);
+  const [resumedBanner, setResumedBanner] = useState(false);
+  const [lastSavedLabel, setLastSavedLabel] = useState<string | null>(null);
   const submittedRef = useRef(false);
 
   const questions = test.questions;
   const current = questions[index];
   const answeredCount = Object.keys(answers).length;
   const flaggedCount = Object.values(flagged).filter(Boolean).length;
+
+  const latestRef = useRef({ index, remaining, answers, flagged });
+  latestRef.current = { index, remaining, answers, flagged };
+
+  const persistProgress = useCallback(async () => {
+    if (submittedRef.current) return;
+    const snap = latestRef.current;
+    try {
+      await api.saveExamProgress({
+        testId: test.summary.id,
+        currentIndex: snap.index,
+        remainingSeconds: Math.max(0, snap.remaining),
+        answersJson: JSON.stringify(snap.answers),
+        flaggedJson: JSON.stringify(snap.flagged),
+      });
+      setLastSavedLabel("Saved");
+    } catch {
+      // Non-fatal: next tick/change retries autosave
+    }
+  }, [test.summary.id]);
+
+  // Restore any saved in-progress attempt on mount
+  useEffect(() => {
+    let active = true;
+    api
+      .getExamProgress(test.summary.id)
+      .then((saved) => {
+        if (!active || !saved) return;
+        try {
+          const parsedAns = JSON.parse(saved.answersJson) as Record<string, number>;
+          const parsedFlags = JSON.parse(saved.flaggedJson) as Record<string, boolean>;
+          if (parsedAns && typeof parsedAns === "object") setAnswers(parsedAns);
+          if (parsedFlags && typeof parsedFlags === "object") setFlagged(parsedFlags);
+        } catch {
+          // Ignore malformed JSON
+        }
+        if (saved.currentIndex >= 0 && saved.currentIndex < questions.length) {
+          setIndex(saved.currentIndex);
+        }
+        if (saved.remainingSeconds > 5 && saved.remainingSeconds <= totalSeconds) {
+          setRemaining(saved.remainingSeconds);
+        }
+        setResumedBanner(true);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setHydrated(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [test.summary.id, questions.length, totalSeconds]);
+
+  // Debounced autosave on answer, flag, or navigation changes
+  useEffect(() => {
+    if (!hydrated || submittedRef.current) return;
+    const t = window.setTimeout(() => {
+      void persistProgress();
+    }, 350);
+    return () => window.clearTimeout(t);
+  }, [answers, flagged, index, hydrated, persistProgress]);
+
+  // Periodic timer autosave every 10 seconds
+  useEffect(() => {
+    if (!hydrated) return;
+    const id = window.setInterval(() => {
+      void persistProgress();
+    }, 10000);
+    return () => window.clearInterval(id);
+  }, [hydrated, persistProgress]);
 
   const doSubmit = useCallback(async () => {
     if (submittedRef.current) return;
@@ -119,16 +192,32 @@ export const ExamRunner: React.FC<Props> = ({ test, user, onComplete, onExit }) 
           </p>
         </div>
         <div className="flex-row">
+          {lastSavedLabel && (
+            <span className="badge badge-green" style={{ fontSize: 11.5 }}>
+              {lastSavedLabel}
+            </span>
+          )}
           <div className={`timer-pill ${isLow ? "low" : ""}`}>
             <Clock size={15} />
             {mins.toString().padStart(2, "0")}:{secs.toString().padStart(2, "0")}
           </div>
-          <button className="btn btn-ghost btn-sm" onClick={onExit}>
-            <X size={15} /> Exit
+          <button
+            className="btn btn-ghost btn-sm"
+            onClick={async () => {
+              await persistProgress();
+              onExit();
+            }}
+          >
+            <X size={15} /> Save &amp; Exit
           </button>
         </div>
       </div>
 
+      {resumedBanner && (
+        <div className="alert alert-info">
+          Resumed your autosaved exam progress. Your answers and timer are saved automatically.
+        </div>
+      )}
       {error && <div className="alert alert-error">{error}</div>}
 
       <div className="exam-shell">

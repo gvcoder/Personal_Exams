@@ -4,13 +4,16 @@ import type {
   AttemptDetail,
   AttemptSummary,
   AuthSessionResponse,
+  BackupInfo,
   CreateUserRequest,
   DashboardStats,
   ExtractedDocument,
   GeneratedTestResponse,
   GenerateTestRequest,
+  InProgressAttempt,
   LeaderboardEntry,
   Question,
+  SaveExamProgressRequest,
   SubmitAttemptRequest,
   TestDetail,
   TestSummary,
@@ -116,7 +119,62 @@ export const api = {
     invoke<AppSettings>("get_settings", { token: requireToken() }),
   saveSettings: (settings: AppSettings) =>
     invoke<AppSettings>("save_settings", { token: requireToken(), settings }),
+
+  saveExamProgress: (req: SaveExamProgressRequest) =>
+    invoke<InProgressAttempt>("save_exam_progress", { token: requireToken(), req }),
+  getExamProgress: (testId: string) =>
+    invoke<InProgressAttempt | null>("get_exam_progress", {
+      token: requireToken(),
+      testId,
+    }),
+  listInProgressAttempts: () =>
+    invoke<InProgressAttempt[]>("list_in_progress_attempts", {
+      token: requireToken(),
+    }),
+  discardExamProgress: (testId: string) =>
+    invoke<void>("discard_exam_progress", { token: requireToken(), testId }),
+
+  createDbBackup: () =>
+    invoke<BackupInfo>("create_db_backup", { token: requireToken() }),
+  listDbBackups: () =>
+    invoke<BackupInfo[]>("list_db_backups", { token: requireToken() }),
+  restoreDbBackup: (fileName: string) =>
+    invoke<BackupInfo>("restore_db_backup", { token: requireToken(), fileName }),
 };
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function escapeCsvCell(value: unknown): string {
+  const s = value === null || value === undefined ? "" : String(value);
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+export function downloadCsv(
+  fileName: string,
+  headers: string[],
+  rows: unknown[][]
+): void {
+  const lines = [
+    headers.map(escapeCsvCell).join(","),
+    ...rows.map((r) => r.map(escapeCsvCell).join(",")),
+  ];
+  const blob = new Blob([lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
 
 export function formatDuration(seconds: number): string {
   const m = Math.floor(seconds / 60);

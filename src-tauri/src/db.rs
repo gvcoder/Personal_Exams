@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-const CURRENT_SCHEMA_VERSION: i32 = 2;
+const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 pub struct Database {
     pub path: PathBuf,
@@ -117,6 +117,17 @@ impl Database {
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS in_progress_attempts (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                test_id TEXT NOT NULL REFERENCES tests(id) ON DELETE CASCADE,
+                current_index INTEGER NOT NULL DEFAULT 0,
+                remaining_seconds INTEGER NOT NULL,
+                answers_json TEXT NOT NULL,
+                flagged_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, test_id)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_questions_test ON questions(test_id);
             CREATE INDEX IF NOT EXISTS idx_attempts_user ON attempts(user_id);
             CREATE INDEX IF NOT EXISTS idx_attempts_test ON attempts(test_id);
@@ -179,8 +190,27 @@ impl Database {
                 }
             }
 
-            conn.execute_batch(&format!("PRAGMA user_version = {};", CURRENT_SCHEMA_VERSION))
+            conn.execute_batch("PRAGMA user_version = 2;")
                 .map_err(|e| format!("Migration v2 version bump failed: {}", e))?;
+            version = 2;
+        }
+
+        if version < 3 {
+            conn.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS in_progress_attempts (
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    test_id TEXT NOT NULL REFERENCES tests(id) ON DELETE CASCADE,
+                    current_index INTEGER NOT NULL DEFAULT 0,
+                    remaining_seconds INTEGER NOT NULL,
+                    answers_json TEXT NOT NULL,
+                    flagged_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, test_id)
+                );
+                PRAGMA user_version = {};",
+                CURRENT_SCHEMA_VERSION
+            ))
+            .map_err(|e| format!("Migration v3 failed: {}", e))?;
         }
 
         Ok(())
@@ -1145,8 +1175,134 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
 
+        tx.execute(
+            "DELETE FROM in_progress_attempts WHERE user_id = ?1 AND test_id = ?2",
+            params![req.user_id, req.test_id],
+        )
+        .map_err(|e| e.to_string())?;
+
         tx.commit().map_err(|e| e.to_string())?;
         self.get_attempt_detail(&attempt_id)
+    }
+
+    // ---- In-Progress Exam Autosave ----
+
+    pub fn save_exam_progress(
+        &self,
+        user_id: &str,
+        req: &SaveExamProgressRequest,
+    ) -> Result<InProgressAttempt, String> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO in_progress_attempts (
+                user_id, test_id, current_index, remaining_seconds,
+                answers_json, flagged_json, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(user_id, test_id) DO UPDATE SET
+                current_index = excluded.current_index,
+                remaining_seconds = excluded.remaining_seconds,
+                answers_json = excluded.answers_json,
+                flagged_json = excluded.flagged_json,
+                updated_at = excluded.updated_at",
+            params![
+                user_id,
+                req.test_id,
+                req.current_index.max(0),
+                req.remaining_seconds.max(0),
+                req.answers_json,
+                req.flagged_json,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        self.get_exam_progress(user_id, &req.test_id)?
+            .ok_or_else(|| "Failed to load saved progress.".into())
+    }
+
+    pub fn get_exam_progress(
+        &self,
+        user_id: &str,
+        test_id: &str,
+    ) -> Result<Option<InProgressAttempt>, String> {
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                "SELECT p.test_id, t.title, t.question_count, p.current_index,
+                        p.remaining_seconds, p.answers_json, p.flagged_json, p.updated_at
+                 FROM in_progress_attempts p
+                 JOIN tests t ON t.id = p.test_id
+                 WHERE p.user_id = ?1 AND p.test_id = ?2",
+                params![user_id, test_id],
+                |r| {
+                    let answers_json: String = r.get(5)?;
+                    let answered_count = count_json_object_keys(&answers_json);
+                    Ok(InProgressAttempt {
+                        test_id: r.get(0)?,
+                        test_title: r.get(1)?,
+                        total_questions: r.get(2)?,
+                        answered_count,
+                        current_index: r.get(3)?,
+                        remaining_seconds: r.get(4)?,
+                        answers_json,
+                        flagged_json: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(row)
+    }
+
+    pub fn list_in_progress_attempts(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<InProgressAttempt>, String> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.test_id, t.title, t.question_count, p.current_index,
+                        p.remaining_seconds, p.answers_json, p.flagged_json, p.updated_at
+                 FROM in_progress_attempts p
+                 JOIN tests t ON t.id = p.test_id
+                 WHERE p.user_id = ?1
+                 ORDER BY p.updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                let answers_json: String = r.get(5)?;
+                let answered_count = count_json_object_keys(&answers_json);
+                Ok(InProgressAttempt {
+                    test_id: r.get(0)?,
+                    test_title: r.get(1)?,
+                    total_questions: r.get(2)?,
+                    answered_count,
+                    current_index: r.get(3)?,
+                    remaining_seconds: r.get(4)?,
+                    answers_json,
+                    flagged_json: r.get(6)?,
+                    updated_at: r.get(7)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn discard_exam_progress(&self, user_id: &str, test_id: &str) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM in_progress_attempts WHERE user_id = ?1 AND test_id = ?2",
+            params![user_id, test_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn list_attempts(&self, user_id: Option<&str>, test_id: Option<&str>) -> Result<Vec<AttemptSummary>, String> {
@@ -1437,6 +1593,145 @@ impl Database {
         .map_err(|e| e.to_string())?;
         self.get_settings()
     }
+
+    // ---- Backup & Restore ----
+
+    pub fn backups_dir(&self) -> PathBuf {
+        let parent = self
+            .path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        parent.join("backups")
+    }
+
+    pub fn create_db_backup(&self, prefix: &str) -> Result<BackupInfo, String> {
+        let dir = self.backups_dir();
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create backup directory: {}", e))?;
+
+        let safe_prefix: String = prefix
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let stamp = Utc::now().format("%Y%m%d_%H%M%S_%3f");
+        let file_name = format!("{}_{}.db", safe_prefix, stamp);
+        let dest = dir.join(&file_name);
+
+        let conn = self.conn()?;
+        // Online, transactionally consistent SQLite backup
+        let dest_str = dest.to_string_lossy().replace('\'', "''");
+        conn.execute_batch(&format!("VACUUM INTO '{}';", dest_str))
+            .map_err(|e| format!("SQLite backup failed: {}", e))?;
+
+        let meta = std::fs::metadata(&dest).map_err(|e| e.to_string())?;
+        Ok(BackupInfo {
+            file_name,
+            path: dest.to_string_lossy().to_string(),
+            size_bytes: meta.len(),
+            created_at: Utc::now().to_rfc3339(),
+        })
+    }
+
+    pub fn list_db_backups(&self) -> Result<Vec<BackupInfo>, String> {
+        let dir = self.backups_dir();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("db") {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()).map(|s| s.to_string())
+            else {
+                continue;
+            };
+            let meta = entry.metadata().map_err(|e| e.to_string())?;
+            let created_at = meta
+                .modified()
+                .ok()
+                .map(|t| chrono::DateTime::<Utc>::from(t).to_rfc3339())
+                .unwrap_or_else(|| Utc::now().to_rfc3339());
+            out.push(BackupInfo {
+                file_name,
+                path: path.to_string_lossy().to_string(),
+                size_bytes: meta.len(),
+                created_at,
+            });
+        }
+        out.sort_by(|a, b| b.file_name.cmp(&a.file_name));
+        Ok(out)
+    }
+
+    pub fn restore_db_backup(&self, file_name: &str) -> Result<BackupInfo, String> {
+        // Guard strictly against path traversal
+        if file_name.contains('/')
+            || file_name.contains('\\')
+            || file_name.contains("..")
+            || !file_name.ends_with(".db")
+        {
+            return Err("Invalid backup file name.".into());
+        }
+
+        let backup_path = self.backups_dir().join(file_name);
+        if !backup_path.is_file() {
+            return Err("Backup file not found.".into());
+        }
+
+        // Validate that the backup is a readable SQLite DB containing the users table
+        {
+            let check_conn = Connection::open(&backup_path)
+                .map_err(|e| format!("Backup is not a valid SQLite database: {}", e))?;
+            let integrity: String = check_conn
+                .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                .map_err(|e| format!("Backup integrity check failed: {}", e))?;
+            if integrity.to_lowercase() != "ok" {
+                return Err(format!("Backup integrity check failed: {}", integrity));
+            }
+            let users_table: i64 = check_conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='users'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if users_table == 0 {
+                return Err("Backup database is missing required ExamForge tables.".into());
+            }
+        }
+
+        // Create a safety backup of the current live DB before overwriting
+        let safety = self.create_db_backup("pre_restore")?;
+
+        // Checkpoint WAL and remove stale sidecars before replacing live DB file
+        if let Ok(conn) = self.conn() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        let wal = self.path.with_extension("db-wal");
+        let shm = self.path.with_extension("db-shm");
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(&shm);
+
+        std::fs::copy(&backup_path, &self.path)
+            .map_err(|e| format!("Failed to restore backup: {}", e))?;
+
+        // Ensure restored DB is upgraded to current schema version
+        let conn = self.conn()?;
+        self.init_schema(&conn)?;
+        self.run_migrations(&conn)?;
+
+        Ok(safety)
+    }
+}
+
+fn count_json_object_keys(json_str: &str) -> i32 {
+    serde_json::from_str::<serde_json::Value>(json_str)
+        .ok()
+        .and_then(|v| v.as_object().map(|m| m.len() as i32))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1476,5 +1771,69 @@ mod tests {
         assert!(!db.login("admin", "StrongPass99!").unwrap().must_change_password);
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn autosave_progress_and_cleanup_on_submit() {
+        let path = temp_db_path("autosave");
+        let db = Database::open(path.clone()).expect("open db");
+        let alice = db.login("alice", "pass123").expect("alice login");
+
+        let saved = db
+            .save_exam_progress(
+                &alice.id,
+                &SaveExamProgressRequest {
+                    test_id: "tst-aws-saa-sample".to_string(),
+                    current_index: 3,
+                    remaining_seconds: 812,
+                    answers_json: r#"{"q-seed-01":0,"q-seed-02":1}"#.to_string(),
+                    flagged_json: r#"{"q-seed-02":true}"#.to_string(),
+                },
+            )
+            .expect("save progress");
+        assert_eq!(saved.current_index, 3);
+        assert_eq!(saved.answered_count, 2);
+        assert_eq!(saved.remaining_seconds, 812);
+
+        let list = db.list_in_progress_attempts(&alice.id).expect("list progress");
+        assert_eq!(list.len(), 1);
+
+        // Submitting clears in-progress record automatically
+        db.submit_attempt(SubmitAttemptRequest {
+            test_id: "tst-aws-saa-sample".to_string(),
+            user_id: alice.id.clone(),
+            duration_seconds: 300,
+            answers: vec![],
+        })
+        .expect("submit attempt");
+        assert!(db
+            .get_exam_progress(&alice.id, "tst-aws-saa-sample")
+            .unwrap()
+            .is_none());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn backup_list_and_restore_guard() {
+        let dir = std::env::temp_dir().join(format!("examforge_bktest_{}", Uuid::new_v4().simple()));
+        let path = dir.join("examforge.db");
+        let db = Database::open(path.clone()).expect("open db");
+
+        let bk = db.create_db_backup("examforge_backup").expect("create backup");
+        assert!(bk.size_bytes > 0);
+        let backups = db.list_db_backups().expect("list backups");
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].file_name, bk.file_name);
+
+        // Path traversal must be rejected
+        assert!(db.restore_db_backup("../evil.db").is_err());
+        assert!(db.restore_db_backup("not_a_db.txt").is_err());
+
+        // Restore valid backup creates pre_restore safety backup
+        let safety = db.restore_db_backup(&bk.file_name).expect("restore backup");
+        assert!(safety.file_name.starts_with("pre_restore_"));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

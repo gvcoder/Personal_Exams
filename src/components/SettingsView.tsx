@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
-import { Save, Database, Sparkles } from "lucide-react";
-import { api } from "../api";
-import type { AppSettings } from "../types";
+import { Save, Database, Sparkles, HardDriveDownload, RotateCcw } from "lucide-react";
+import { api, formatBytes, formatDate } from "../api";
+import type { AppSettings, BackupInfo } from "../types";
+import { Modal } from "./ConfirmDialog";
 
 interface Props {
   onToast: (msg: string) => void;
@@ -9,12 +10,58 @@ interface Props {
 
 export const SettingsView: React.FC<Props> = ({ onToast }) => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [backups, setBackups] = useState<BackupInfo[]>([]);
+  const [backingUp, setBackingUp] = useState(false);
+  const [restoreTarget, setRestoreTarget] = useState<BackupInfo | null>(null);
+  const [restoring, setRestoring] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const loadBackups = async () => {
+    try {
+      const list = await api.listDbBackups();
+      setBackups(list);
+    } catch {
+      // ignore initial list failure
+    }
+  };
+
   useEffect(() => {
     api.getSettings().then(setSettings).catch((e) => setError(String(e)));
+    void loadBackups();
   }, []);
+
+  const handleBackup = async () => {
+    setBackingUp(true);
+    setError(null);
+    try {
+      const bk = await api.createDbBackup();
+      onToast(`Backup created: ${bk.fileName}`);
+      await loadBackups();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBackingUp(false);
+    }
+  };
+
+  const handleRestore = async () => {
+    if (!restoreTarget) return;
+    setRestoring(true);
+    setError(null);
+    try {
+      const safety = await api.restoreDbBackup(restoreTarget.fileName);
+      onToast(`Restored ${restoreTarget.fileName} (safety backup: ${safety.fileName}).`);
+      setRestoreTarget(null);
+      await loadBackups();
+      const refreshed = await api.getSettings();
+      setSettings(refreshed);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setRestoring(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -133,6 +180,81 @@ export const SettingsView: React.FC<Props> = ({ onToast }) => {
           </div>
         </div>
       </div>
+
+      <div className="card" style={{ marginTop: 20 }}>
+        <div className="card-header">
+          <h3 className="card-title"><HardDriveDownload size={16} color="#059669" /> Database Backup &amp; Restore</h3>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={handleBackup}
+            disabled={backingUp}
+          >
+            <HardDriveDownload size={14} /> {backingUp ? "Creating..." : "Create Backup"}
+          </button>
+        </div>
+        <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+          Uses SQLite online <code>VACUUM INTO</code> for consistent snapshots without stopping the app. Restoring automatically saves a <code>pre_restore</code> safety backup first.
+        </p>
+
+        {backups.length === 0 ? (
+          <div className="empty-state" style={{ padding: "22px 16px" }}>
+            No backups created yet. Click <strong>Create Backup</strong> to save a snapshot.
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Backup File</th>
+                  <th>Size</th>
+                  <th>Created</th>
+                  <th style={{ textAlign: "right" }}>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {backups.map((b) => (
+                  <tr key={b.fileName}>
+                    <td className="mono">{b.fileName}</td>
+                    <td>{formatBytes(b.sizeBytes)}</td>
+                    <td className="muted">{formatDate(b.createdAt)}</td>
+                    <td style={{ textAlign: "right" }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => setRestoreTarget(b)}
+                      >
+                        <RotateCcw size={13} /> Restore
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <Modal
+        open={!!restoreTarget}
+        title="Restore Database Backup?"
+        onClose={() => setRestoreTarget(null)}
+        footer={
+          <>
+            <button className="btn btn-secondary" onClick={() => setRestoreTarget(null)}>Cancel</button>
+            <button className="btn btn-danger" onClick={handleRestore} disabled={restoring}>
+              {restoring ? "Restoring..." : "Restore Backup"}
+            </button>
+          </>
+        }
+      >
+        <p style={{ marginTop: 0 }}>
+          Restore live data from <strong className="mono">{restoreTarget?.fileName}</strong>?
+        </p>
+        <div className="alert alert-info" style={{ marginBottom: 0 }}>
+          A <strong>pre_restore</strong> safety backup of your current database will be created automatically before overwriting.
+        </div>
+      </Modal>
     </div>
   );
 };
