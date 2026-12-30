@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { UserPlus, Edit3, Trash2, Shield, User as UserIcon } from "lucide-react";
+import { UserPlus, Edit3, Trash2, Shield, User as UserIcon, Search } from "lucide-react";
 import { api, formatDate } from "../api";
 import type { User, UserRole } from "../types";
 import { Modal } from "./ConfirmDialog";
@@ -14,6 +14,10 @@ export const UserManager: React.FC<Props> = ({ currentUser, onToast }) => {
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<User | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<User | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [roleFilter, setRoleFilter] = useState<"all" | "admin" | "user">("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "inactive">("all");
   const [error, setError] = useState<string | null>(null);
 
   const [username, setUsername] = useState("");
@@ -92,19 +96,37 @@ export const UserManager: React.FC<Props> = ({ currentUser, onToast }) => {
     }
   };
 
-  const handleDelete = async (u: User) => {
-    if (u.id === currentUser.id) {
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    if (deleteTarget.id === currentUser.id) {
       onToast("You cannot delete your own active admin account.");
+      setDeleteTarget(null);
       return;
     }
     try {
-      await api.deleteUser(u.id);
-      onToast(`Deleted user "${u.username}".`);
+      await api.deleteUser(deleteTarget.id);
+      onToast(`Deleted user "${deleteTarget.username}".`);
+      setDeleteTarget(null);
       await load();
     } catch (err) {
       setError(String(err));
+      setDeleteTarget(null);
     }
   };
+
+  const filteredUsers = users.filter((u) => {
+    const q = searchQuery.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      u.fullName.toLowerCase().includes(q) ||
+      u.username.toLowerCase().includes(q) ||
+      u.email.toLowerCase().includes(q);
+    const matchesRole = roleFilter === "all" || u.role === roleFilter;
+    const matchesStatus =
+      statusFilter === "all" ||
+      (statusFilter === "active" ? u.isActive : !u.isActive);
+    return matchesSearch && matchesRole && matchesStatus;
+  });
 
   return (
     <div>
@@ -122,8 +144,34 @@ export const UserManager: React.FC<Props> = ({ currentUser, onToast }) => {
       {error && !modalOpen && <div className="alert alert-error">{error}</div>}
 
       <div className="card">
+        <div className="flex-between" style={{ marginBottom: 14, flexWrap: "wrap", gap: 10 }}>
+          <div style={{ position: "relative", minWidth: 240, flex: "1 1 240px", maxWidth: 340 }}>
+            <Search size={14} style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: "var(--text-muted)" }} />
+            <input
+              className="input"
+              style={{ paddingLeft: 32 }}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search name, username, or email..."
+            />
+          </div>
+          <div className="flex-row">
+            <select className="select" style={{ width: 130 }} value={roleFilter} onChange={(e) => setRoleFilter(e.target.value as "all" | "admin" | "user")}>
+              <option value="all">All Roles</option>
+              <option value="admin">Admin</option>
+              <option value="user">Candidate</option>
+            </select>
+            <select className="select" style={{ width: 130 }} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as "all" | "active" | "inactive")}>
+              <option value="all">All Status</option>
+              <option value="active">Active</option>
+              <option value="inactive">Inactive</option>
+            </select>
+          </div>
+        </div>
         {loading ? (
           <div className="empty-state">Loading users...</div>
+        ) : filteredUsers.length === 0 ? (
+          <div className="empty-state">No users match the current filter.</div>
         ) : (
           <div className="table-wrap">
             <table>
@@ -138,7 +186,7 @@ export const UserManager: React.FC<Props> = ({ currentUser, onToast }) => {
                 </tr>
               </thead>
               <tbody>
-                {users.map((u) => (
+                {filteredUsers.map((u) => (
                   <tr key={u.id}>
                     <td>
                       <div className="flex-row">
@@ -171,7 +219,7 @@ export const UserManager: React.FC<Props> = ({ currentUser, onToast }) => {
                         </button>
                         <button
                           className="btn btn-danger btn-sm"
-                          onClick={() => handleDelete(u)}
+                          onClick={() => setDeleteTarget(u)}
                           disabled={u.id === currentUser.id}
                           title={u.id === currentUser.id ? "Cannot delete yourself" : "Delete user"}
                         >
@@ -268,6 +316,25 @@ export const UserManager: React.FC<Props> = ({ currentUser, onToast }) => {
             </label>
           )}
         </form>
+      </Modal>
+
+      <Modal
+        open={!!deleteTarget}
+        title="Delete User Account?"
+        onClose={() => setDeleteTarget(null)}
+        footer={
+          <>
+            <button className="btn btn-secondary" onClick={() => setDeleteTarget(null)}>Cancel</button>
+            <button className="btn btn-danger" onClick={confirmDelete}>Delete User</button>
+          </>
+        }
+      >
+        <p style={{ marginTop: 0 }}>
+          Permanently delete <strong>{deleteTarget?.fullName}</strong> (<code>@{deleteTarget?.username}</code>)?
+        </p>
+        <div className="alert alert-info" style={{ marginBottom: 0 }}>
+          This will also remove their saved exam history and revoke any active sessions.
+        </div>
       </Modal>
     </div>
   );

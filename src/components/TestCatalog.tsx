@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
-import { Play, Plus, Eye, Globe, Trash2, Clock, Award, Sparkles } from "lucide-react";
+import { Play, Plus, Eye, Globe, Trash2, Clock, Award, Sparkles, Search } from "lucide-react";
 import { api, formatDate, formatDuration } from "../api";
 import type { InProgressAttempt, TestDetail, TestSummary, User } from "../types";
+import { Modal } from "./ConfirmDialog";
 
 interface Props {
   user: User;
@@ -21,6 +22,10 @@ export const TestCatalog: React.FC<Props> = ({
   const isAdmin = user.role === "admin";
   const [tests, setTests] = useState<TestSummary[]>([]);
   const [inProgress, setInProgress] = useState<Record<string, InProgressAttempt>>({});
+  const [deleteTarget, setDeleteTarget] = useState<TestSummary | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [complexityFilter, setComplexityFilter] = useState<string>("all");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -45,6 +50,11 @@ export const TestCatalog: React.FC<Props> = ({
   const handleDiscardProgress = async (testId: string) => {
     try {
       await api.discardExamProgress(testId);
+      try {
+        window.localStorage.removeItem(`examforge_shuffle_${user.id}_${testId}`);
+      } catch {
+        // ignore
+      }
       setInProgress((prev) => {
         const next = { ...prev };
         delete next[testId];
@@ -93,15 +103,30 @@ export const TestCatalog: React.FC<Props> = ({
     }
   };
 
-  const handleDelete = async (t: TestSummary) => {
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
     try {
-      await api.deleteTest(t.id);
-      onToast(`Deleted "${t.title}".`);
+      await api.deleteTest(deleteTarget.id);
+      onToast(`Deleted "${deleteTarget.title}".`);
+      setDeleteTarget(null);
       await load();
     } catch (e) {
       setError(String(e));
+      setDeleteTarget(null);
     }
   };
+
+  const filteredTests = tests.filter((t) => {
+    const q = searchQuery.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      t.title.toLowerCase().includes(q) ||
+      t.examStyle.toLowerCase().includes(q) ||
+      t.sourceFilename.toLowerCase().includes(q);
+    const matchesComplexity = complexityFilter === "all" || t.complexity === complexityFilter;
+    const matchesStatus = !isAdmin || statusFilter === "all" || t.status === statusFilter;
+    return matchesSearch && matchesComplexity && matchesStatus;
+  });
 
   return (
     <div>
@@ -123,6 +148,37 @@ export const TestCatalog: React.FC<Props> = ({
 
       {error && <div className="alert alert-error">{error}</div>}
 
+      {tests.length > 0 && (
+        <div className="flex-between" style={{ marginBottom: 14, flexWrap: "wrap", gap: 10 }}>
+          <div style={{ position: "relative", minWidth: 240, flex: "1 1 240px", maxWidth: 360 }}>
+            <Search size={14} style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: "var(--text-muted)" }} />
+            <input
+              className="input"
+              style={{ paddingLeft: 32 }}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search exam title, style, or file..."
+            />
+          </div>
+          <div className="flex-row">
+            <select className="select" style={{ width: 150 }} value={complexityFilter} onChange={(e) => setComplexityFilter(e.target.value)}>
+              <option value="all">All Complexity</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="mixed">Mixed</option>
+            </select>
+            {isAdmin && (
+              <select className="select" style={{ width: 140 }} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+                <option value="all">All Status</option>
+                <option value="published">Published</option>
+                <option value="draft">Draft</option>
+              </select>
+            )}
+          </div>
+        </div>
+      )}
+
       {loading ? (
         <div className="empty-state">Loading exams...</div>
       ) : tests.length === 0 ? (
@@ -134,6 +190,8 @@ export const TestCatalog: React.FC<Props> = ({
             </button>
           )}
         </div>
+      ) : filteredTests.length === 0 ? (
+        <div className="card empty-state">No exams match your current search/filter.</div>
       ) : isAdmin ? (
         <div className="card">
           <div className="table-wrap">
@@ -150,7 +208,7 @@ export const TestCatalog: React.FC<Props> = ({
                 </tr>
               </thead>
               <tbody>
-                {tests.map((t) => (
+                {filteredTests.map((t) => (
                   <tr key={t.id}>
                     <td>
                       <strong>{t.title}</strong>
@@ -193,7 +251,7 @@ export const TestCatalog: React.FC<Props> = ({
                         <button className="btn btn-primary btn-sm" onClick={() => handleStart(t.id)}>
                           <Play size={13} /> Preview
                         </button>
-                        <button className="btn btn-danger btn-sm" onClick={() => handleDelete(t)}>
+                        <button className="btn btn-danger btn-sm" onClick={() => setDeleteTarget(t)}>
                           <Trash2 size={13} />
                         </button>
                       </div>
@@ -206,7 +264,7 @@ export const TestCatalog: React.FC<Props> = ({
         </div>
       ) : (
         <div className="grid-2">
-          {tests.map((t) => {
+          {filteredTests.map((t) => {
             const saved = inProgress[t.id];
             return (
             <div key={t.id} className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -269,6 +327,25 @@ export const TestCatalog: React.FC<Props> = ({
           })}
         </div>
       )}
+
+      <Modal
+        open={!!deleteTarget}
+        title="Delete Exam?"
+        onClose={() => setDeleteTarget(null)}
+        footer={
+          <>
+            <button className="btn btn-secondary" onClick={() => setDeleteTarget(null)}>Cancel</button>
+            <button className="btn btn-danger" onClick={confirmDelete}>Delete Exam</button>
+          </>
+        }
+      >
+        <p style={{ marginTop: 0 }}>
+          Permanently delete <strong>{deleteTarget?.title}</strong>?
+        </p>
+        <div className="alert alert-info" style={{ marginBottom: 0 }}>
+          This will permanently remove all {deleteTarget?.questionCount} questions and {deleteTarget?.attemptsCount} recorded attempt(s) for this exam.
+        </div>
+      </Modal>
     </div>
   );
 };

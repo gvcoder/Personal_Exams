@@ -63,6 +63,7 @@ export const TestBuilder: React.FC<Props> = ({
 
   // Edit question modal state
   const [editingQ, setEditingQ] = useState<Question | null>(null);
+  const [deleteQTarget, setDeleteQTarget] = useState<Question | null>(null);
   const [qPrompt, setQPrompt] = useState("");
   const [qOptions, setQOptions] = useState<string[]>(["", "", "", ""]);
   const [qCorrect, setQCorrect] = useState(0);
@@ -181,15 +182,17 @@ export const TestBuilder: React.FC<Props> = ({
     }
   };
 
-  const removeQuestion = async (qid: string) => {
-    if (!createdTest) return;
+  const confirmRemoveQuestion = async () => {
+    if (!createdTest || !deleteQTarget) return;
     try {
-      await api.deleteQuestion(qid);
+      await api.deleteQuestion(deleteQTarget.id);
       const updated = await api.getTestDetail(createdTest.summary.id);
       setCreatedTest(updated);
+      setDeleteQTarget(null);
       onToast("Question removed from test.");
     } catch (err) {
       setError(String(err));
+      setDeleteQTarget(null);
     }
   };
 
@@ -356,7 +359,7 @@ export const TestBuilder: React.FC<Props> = ({
                 <button className="btn btn-secondary btn-sm" onClick={() => openEditQuestion(q)}>
                   <Edit3 size={13} /> Edit
                 </button>
-                <button className="btn btn-danger btn-sm" onClick={() => removeQuestion(q.id)}>
+                <button className="btn btn-danger btn-sm" onClick={() => setDeleteQTarget(q)}>
                   <Trash2 size={13} />
                 </button>
               </div>
@@ -453,6 +456,25 @@ export const TestBuilder: React.FC<Props> = ({
               <textarea className="textarea" style={{ minHeight: 75 }} value={qExplanation} onChange={(e) => setQExplanation(e.target.value)} required />
             </div>
           </form>
+        </Modal>
+
+        <Modal
+          open={!!deleteQTarget}
+          title="Delete Question?"
+          onClose={() => setDeleteQTarget(null)}
+          footer={
+            <>
+              <button className="btn btn-secondary" onClick={() => setDeleteQTarget(null)}>Cancel</button>
+              <button className="btn btn-danger" onClick={confirmRemoveQuestion}>Delete Question</button>
+            </>
+          }
+        >
+          <p style={{ marginTop: 0 }}>
+            Remove <strong>Rank #{deleteQTarget?.rankOrder}</strong> ({deleteQTarget?.topic}) from this exam?
+          </p>
+          <p className="muted" style={{ fontSize: 13, marginBottom: 0 }}>
+            {deleteQTarget?.prompt}
+          </p>
         </Modal>
       </div>
     );

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Trophy, Clock, Target, Download } from "lucide-react";
+import { Trophy, Clock, Target, Download, Search } from "lucide-react";
 import { api, downloadCsv, formatDate, formatDuration } from "../api";
 import type { AttemptSummary, LeaderboardEntry, TestSummary } from "../types";
 
@@ -13,6 +13,7 @@ export const Leaderboard: React.FC<Props> = ({ onInspectAttempt }) => {
   const [entries, setEntries] = useState<LeaderboardEntry[]>([]);
   const [attempts, setAttempts] = useState<AttemptSummary[]>([]);
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -38,6 +39,21 @@ export const Leaderboard: React.FC<Props> = ({ onInspectAttempt }) => {
     };
   }, [selectedTestId, selectedUserId]);
 
+  const q = searchQuery.trim().toLowerCase();
+  const filteredEntries = entries.filter(
+    (e) =>
+      !q ||
+      e.fullName.toLowerCase().includes(q) ||
+      e.username.toLowerCase().includes(q)
+  );
+  const filteredAttempts = attempts.filter(
+    (a) =>
+      !q ||
+      a.userFullName.toLowerCase().includes(q) ||
+      a.username.toLowerCase().includes(q) ||
+      a.testTitle.toLowerCase().includes(q)
+  );
+
   return (
     <div>
       <div className="page-header">
@@ -45,10 +61,20 @@ export const Leaderboard: React.FC<Props> = ({ onInspectAttempt }) => {
           <h1>Admin Leaderboard</h1>
           <p>Rankings based on average score, best score, scenario vs. definition accuracy, and completion speed.</p>
         </div>
-        <div className="flex-row">
+        <div className="flex-row" style={{ flexWrap: "wrap" }}>
+          <div style={{ position: "relative", width: 220 }}>
+            <Search size={14} style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: "var(--text-muted)" }} />
+            <input
+              className="input"
+              style={{ paddingLeft: 32 }}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search candidate or exam..."
+            />
+          </div>
           <select
             className="select"
-            style={{ width: 260 }}
+            style={{ width: 240 }}
             value={selectedTestId}
             onChange={(e) => setSelectedTestId(e.target.value)}
           >
@@ -100,8 +126,8 @@ export const Leaderboard: React.FC<Props> = ({ onInspectAttempt }) => {
 
         {loading ? (
           <div className="empty-state">Calculating rankings...</div>
-        ) : entries.length === 0 ? (
-          <div className="empty-state">No completed attempts for this selection yet.</div>
+        ) : filteredEntries.length === 0 ? (
+          <div className="empty-state">No completed attempts match this filter.</div>
         ) : (
           <div className="table-wrap">
             <table>
@@ -119,7 +145,7 @@ export const Leaderboard: React.FC<Props> = ({ onInspectAttempt }) => {
                 </tr>
               </thead>
               <tbody>
-                {entries.map((e) => (
+                {filteredEntries.map((e) => (
                   <tr
                     key={e.userId}
                     style={selectedUserId === e.userId ? { background: "var(--primary-soft)" } : undefined}
@@ -194,7 +220,7 @@ export const Leaderboard: React.FC<Props> = ({ onInspectAttempt }) => {
             </button>
           </div>
         </div>
-        {attempts.length === 0 ? (
+        {filteredAttempts.length === 0 ? (
           <div className="empty-state">No attempts found.</div>
         ) : (
           <div className="table-wrap">
@@ -211,7 +237,7 @@ export const Leaderboard: React.FC<Props> = ({ onInspectAttempt }) => {
                 </tr>
               </thead>
               <tbody>
-                {attempts.map((a) => (
+                {filteredAttempts.map((a) => (
                   <tr key={a.id}>
                     <td><strong>{a.userFullName}</strong></td>
                     <td>{a.testTitle}</td>
