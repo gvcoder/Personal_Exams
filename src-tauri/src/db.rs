@@ -1053,6 +1053,96 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_question_regen_context(
+        &self,
+        question_id: &str,
+    ) -> Result<(String, String, String, String, Question), String> {
+        let conn = self.conn()?;
+        let row: (String, String, String, String) = conn
+            .query_row(
+                "SELECT t.id, t.source_text, t.source_filename, t.exam_style
+                 FROM questions q
+                 JOIN tests t ON t.id = q.test_id
+                 WHERE q.id = ?1",
+                params![question_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|_| "Question not found.".to_string())?;
+        let questions = self.load_questions(&conn, &row.0)?;
+        let q = questions
+            .into_iter()
+            .find(|item| item.id == question_id)
+            .ok_or_else(|| "Question not found.".to_string())?;
+        Ok((row.0, row.1, row.2, row.3, q))
+    }
+
+    pub fn replace_question_and_rerank(
+        &self,
+        test_id: &str,
+        question_id: &str,
+        replacement: &Question,
+        source_text: &str,
+        engine_used: &str,
+    ) -> Result<TestDetail, String> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        let opts_json = serde_json::to_string(&replacement.options).map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE questions
+             SET q_type = ?1, complexity = ?2, topic = ?3, prompt = ?4,
+                 options_json = ?5, correct_index = ?6, explanation = ?7,
+                 source_excerpt = ?8
+             WHERE id = ?9",
+            params![
+                replacement.q_type,
+                replacement.complexity,
+                replacement.topic,
+                replacement.prompt,
+                opts_json,
+                replacement.correct_index.clamp(0, 3),
+                replacement.explanation,
+                replacement.source_excerpt,
+                question_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut all_q = self.load_questions(&tx, test_id)?;
+        crate::ai_engine::validate_and_rank(&mut all_q, source_text, engine_used);
+
+        for q in &all_q {
+            let notes_json = serde_json::to_string(&q.validation_notes).map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE questions
+                 SET rank_order = ?1, quality_score = ?2, validation_status = ?3, validation_notes_json = ?4
+                 WHERE id = ?5",
+                params![
+                    q.rank_order,
+                    q.quality_score,
+                    q.validation_status,
+                    notes_json,
+                    q.id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let avg = if all_q.is_empty() {
+            0.0
+        } else {
+            all_q.iter().map(|q| q.quality_score).sum::<f64>() / all_q.len() as f64
+        };
+        tx.execute(
+            "UPDATE tests SET avg_quality_score = ?1 WHERE id = ?2",
+            params![avg, test_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.commit().map_err(|e| e.to_string())?;
+        self.get_test_detail(test_id)
+    }
+
     fn recompute_test_stats(&self, conn: &Connection, test_id: &str) -> Result<(), String> {
         let questions = self.load_questions(conn, test_id)?;
         let count = questions.len() as i32;

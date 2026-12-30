@@ -1,7 +1,9 @@
-use crate::models::{AppSettings, GenerateTestRequest, Question, ValidationSummary};
+use crate::models::{
+    AppSettings, GenerateTestRequest, Question, TestConnectionResult, ValidationSummary,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const STOP_WORDS: &[&str] = &[
     "the", "and", "for", "that", "with", "this", "from", "are", "was", "were", "will", "would",
@@ -28,27 +30,79 @@ pub async fn generate_and_rank_questions(
     let target_scenario = ((total as f64) * 0.7).round() as i32;
     let target_definition = total - target_scenario;
 
-    let (mut questions, engine_used) = if settings.ai_provider == "openai"
-        && !settings.api_key.trim().is_empty()
-    {
-        match generate_via_openai(req, settings, total, target_scenario, target_definition).await {
-            Ok(qs) if !qs.is_empty() => (qs, format!("AI ({})", settings.model_name)),
-            Ok(_) | Err(_) => {
-                let qs = generate_local_exam(req, target_scenario, target_definition);
+    let mut fallback_reason: Option<String> = None;
+
+    let (mut questions, engine_used) = match settings.ai_provider.as_str() {
+        "openai" => {
+            if settings.api_key.trim().is_empty() {
+                fallback_reason = Some(
+                    "OpenAI provider is selected, but no API key is configured in OS Keyring."
+                        .to_string(),
+                );
+                let qs = generate_local_exam(req, target_scenario, target_definition, 0);
                 (qs, "Local Exam Synthesizer (API fallback)".to_string())
+            } else {
+                match generate_chunked_openai(req, settings, total, target_scenario, target_definition).await {
+                    Ok((qs, partial_err)) if !qs.is_empty() => {
+                        if let Some(err) = partial_err {
+                            fallback_reason = Some(err);
+                        }
+                        (qs, format!("AI ({})", settings.model_name))
+                    }
+                    Ok((_, partial_err)) => {
+                        fallback_reason = Some(
+                            partial_err.unwrap_or_else(|| {
+                                "OpenAI returned zero valid questions.".to_string()
+                            }),
+                        );
+                        let qs = generate_local_exam(req, target_scenario, target_definition, 0);
+                        (qs, "Local Exam Synthesizer (API fallback)".to_string())
+                    }
+                    Err(e) => {
+                        fallback_reason = Some(e);
+                        let qs = generate_local_exam(req, target_scenario, target_definition, 0);
+                        (qs, "Local Exam Synthesizer (API fallback)".to_string())
+                    }
+                }
             }
         }
-    } else if settings.ai_provider == "gemini" && !settings.api_key.trim().is_empty() {
-        match generate_via_gemini(req, settings, total, target_scenario, target_definition).await {
-            Ok(qs) if !qs.is_empty() => (qs, format!("Gemini ({})", settings.model_name)),
-            Ok(_) | Err(_) => {
-                let qs = generate_local_exam(req, target_scenario, target_definition);
+        "gemini" => {
+            if settings.api_key.trim().is_empty() {
+                fallback_reason = Some(
+                    "Gemini provider is selected, but no API key is configured in OS Keyring."
+                        .to_string(),
+                );
+                let qs = generate_local_exam(req, target_scenario, target_definition, 0);
                 (qs, "Local Exam Synthesizer (Gemini fallback)".to_string())
+            } else {
+                match generate_chunked_gemini(req, settings, total, target_scenario, target_definition).await {
+                    Ok((qs, partial_err)) if !qs.is_empty() => {
+                        if let Some(err) = partial_err {
+                            fallback_reason = Some(err);
+                        }
+                        (qs, format!("Gemini ({})", settings.model_name))
+                    }
+                    Ok((_, partial_err)) => {
+                        fallback_reason = Some(
+                            partial_err.unwrap_or_else(|| {
+                                "Gemini returned zero valid questions.".to_string()
+                            }),
+                        );
+                        let qs = generate_local_exam(req, target_scenario, target_definition, 0);
+                        (qs, "Local Exam Synthesizer (Gemini fallback)".to_string())
+                    }
+                    Err(e) => {
+                        fallback_reason = Some(e);
+                        let qs = generate_local_exam(req, target_scenario, target_definition, 0);
+                        (qs, "Local Exam Synthesizer (Gemini fallback)".to_string())
+                    }
+                }
             }
         }
-    } else {
-        let qs = generate_local_exam(req, target_scenario, target_definition);
-        (qs, "Local Exam Synthesizer (Offline AI)".to_string())
+        _ => {
+            let qs = generate_local_exam(req, target_scenario, target_definition, 0);
+            (qs, "Local Exam Synthesizer (Offline AI)".to_string())
+        }
     };
 
     // Guarantee exact count & 70/30 distribution if an external AI slightly missed
@@ -58,14 +112,387 @@ pub async fn generate_and_rank_questions(
         let need_sc = (target_scenario - have_sc).max(0);
         let need_def = (target_definition - have_def).max(0);
         if need_sc + need_def > 0 {
-            let filler = generate_local_exam(req, need_sc, need_def);
+            if fallback_reason.is_none() && settings.ai_provider != "local" {
+                fallback_reason = Some(format!(
+                    "External AI returned {} of {} questions; filled {} remaining item(s) locally.",
+                    questions.len(),
+                    total,
+                    need_sc + need_def
+                ));
+            }
+            let filler = generate_local_exam(req, need_sc, need_def, questions.len());
             questions.extend(filler);
         }
     }
     questions.truncate(total as usize);
 
-    let validation = validate_and_rank(&mut questions, &req.source_text, &engine_used);
+    let mut validation = validate_and_rank(&mut questions, &req.source_text, &engine_used);
+    validation.fallback_reason = fallback_reason;
     Ok((questions, validation))
+}
+
+/// Splits large exam generation requests into batches of at most `max_batch` questions
+/// while preserving the exact scenario/definition totals.
+pub fn build_generation_batches(
+    total: i32,
+    scenario_target: i32,
+    definition_target: i32,
+    max_batch: i32,
+) -> Vec<(i32, i32)> {
+    let batch_cap = max_batch.max(1);
+    if total <= batch_cap {
+        return vec![(scenario_target, definition_target)];
+    }
+    let num_batches = (total + batch_cap - 1) / batch_cap;
+    let mut batches = Vec::with_capacity(num_batches as usize);
+    let mut rem_sc = scenario_target;
+    let mut rem_def = definition_target;
+
+    for i in 0..num_batches {
+        let left = num_batches - i;
+        let max_sc = rem_sc.min(batch_cap);
+        let sc = if left == 1 {
+            max_sc
+        } else {
+            (rem_sc / left).min(batch_cap)
+        };
+        let remaining_cap = (batch_cap - sc).max(0);
+        let def = if left == 1 {
+            rem_def.min(remaining_cap)
+        } else {
+            (rem_def / left).min(remaining_cap)
+        };
+        rem_sc -= sc;
+        rem_def -= def;
+        if sc + def > 0 {
+            batches.push((sc, def));
+        }
+    }
+    // Distribute any leftover counts without exceeding batch_cap
+    for b in batches.iter_mut() {
+        while rem_sc > 0 && b.0 + b.1 < batch_cap {
+            b.0 += 1;
+            rem_sc -= 1;
+        }
+        while rem_def > 0 && b.0 + b.1 < batch_cap {
+            b.1 += 1;
+            rem_def -= 1;
+        }
+    }
+    batches
+}
+
+async fn generate_chunked_openai(
+    req: &GenerateTestRequest,
+    settings: &AppSettings,
+    total: i32,
+    target_scenario: i32,
+    target_definition: i32,
+) -> Result<(Vec<Question>, Option<String>), String> {
+    let batches = build_generation_batches(total, target_scenario, target_definition, 15);
+    let mut all = Vec::new();
+    let mut errors = Vec::new();
+
+    for (idx, (sc, def)) in batches.iter().enumerate() {
+        let b_total = sc + def;
+        match generate_via_openai(req, settings, b_total, *sc, *def).await {
+            Ok(qs) => all.extend(qs),
+            Err(e) => errors.push(format!("Batch {}/{}: {}", idx + 1, batches.len(), e)),
+        }
+    }
+
+    if all.is_empty() && !errors.is_empty() {
+        return Err(errors.join(" | "));
+    }
+    let partial = if errors.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Partial fallback — {}",
+            errors.join(" | ")
+        ))
+    };
+    Ok((all, partial))
+}
+
+async fn generate_chunked_gemini(
+    req: &GenerateTestRequest,
+    settings: &AppSettings,
+    total: i32,
+    target_scenario: i32,
+    target_definition: i32,
+) -> Result<(Vec<Question>, Option<String>), String> {
+    let batches = build_generation_batches(total, target_scenario, target_definition, 15);
+    let mut all = Vec::new();
+    let mut errors = Vec::new();
+
+    for (idx, (sc, def)) in batches.iter().enumerate() {
+        let b_total = sc + def;
+        match generate_via_gemini(req, settings, b_total, *sc, *def).await {
+            Ok(qs) => all.extend(qs),
+            Err(e) => errors.push(format!("Batch {}/{}: {}", idx + 1, batches.len(), e)),
+        }
+    }
+
+    if all.is_empty() && !errors.is_empty() {
+        return Err(errors.join(" | "));
+    }
+    let partial = if errors.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Partial fallback — {}",
+            errors.join(" | ")
+        ))
+    };
+    Ok((all, partial))
+}
+
+/// Tests connectivity, authentication, and model availability for the configured AI provider.
+pub async fn test_connection(settings: &AppSettings) -> TestConnectionResult {
+    let start = Instant::now();
+    match settings.ai_provider.as_str() {
+        "local" => TestConnectionResult {
+            ok: true,
+            provider: "local".to_string(),
+            model: "Local Exam Synthesizer".to_string(),
+            latency_ms: start.elapsed().as_millis() as u64,
+            message: "Offline Local Exam Synthesizer is ready (no network or API key required)."
+                .to_string(),
+        },
+        "openai" => {
+            if settings.api_key.trim().is_empty() {
+                return TestConnectionResult {
+                    ok: false,
+                    provider: "openai".to_string(),
+                    model: settings.model_name.clone(),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    message: "No API key provided. Enter an API key before testing.".to_string(),
+                };
+            }
+            let base = settings.api_base_url.trim_end_matches('/');
+            let url = format!("{}/chat/completions", base);
+            let model = if settings.model_name.trim().is_empty() {
+                "gpt-4o-mini"
+            } else {
+                settings.model_name.trim()
+            };
+            let client = match reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    return TestConnectionResult {
+                        ok: false,
+                        provider: "openai".to_string(),
+                        model: model.to_string(),
+                        latency_ms: start.elapsed().as_millis() as u64,
+                        message: format!("HTTP client error: {}", e),
+                    };
+                }
+            };
+            let body = json!({
+                "model": model,
+                "max_tokens": 5,
+                "messages": [{ "role": "user", "content": "Reply with OK" }]
+            });
+            match client
+                .post(&url)
+                .bearer_auth(settings.api_key.trim())
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let latency = start.elapsed().as_millis() as u64;
+                    if status.is_success() {
+                        TestConnectionResult {
+                            ok: true,
+                            provider: "openai".to_string(),
+                            model: model.to_string(),
+                            latency_ms: latency,
+                            message: format!("Connected successfully to {} (HTTP {}).", model, status.as_u16()),
+                        }
+                    } else {
+                        let snippet: String = resp
+                            .text()
+                            .await
+                            .unwrap_or_default()
+                            .chars()
+                            .take(180)
+                            .collect();
+                        TestConnectionResult {
+                            ok: false,
+                            provider: "openai".to_string(),
+                            model: model.to_string(),
+                            latency_ms: latency,
+                            message: format!("HTTP {} from endpoint: {}", status.as_u16(), snippet),
+                        }
+                    }
+                }
+                Err(e) => TestConnectionResult {
+                    ok: false,
+                    provider: "openai".to_string(),
+                    model: model.to_string(),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    message: format!("Connection failed: {}", e),
+                },
+            }
+        }
+        "gemini" => {
+            if settings.api_key.trim().is_empty() {
+                return TestConnectionResult {
+                    ok: false,
+                    provider: "gemini".to_string(),
+                    model: settings.model_name.clone(),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    message: "No Gemini API key provided. Enter an API key before testing."
+                        .to_string(),
+                };
+            }
+            let model = if settings.model_name.trim().is_empty() {
+                "gemini-2.0-flash"
+            } else {
+                settings.model_name.trim()
+            };
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+                model,
+                settings.api_key.trim()
+            );
+            let client = match reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    return TestConnectionResult {
+                        ok: false,
+                        provider: "gemini".to_string(),
+                        model: model.to_string(),
+                        latency_ms: start.elapsed().as_millis() as u64,
+                        message: format!("HTTP client error: {}", e),
+                    };
+                }
+            };
+            let body = json!({
+                "contents": [{ "parts": [{ "text": "Reply with OK" }] }]
+            });
+            match client.post(&url).json(&body).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let latency = start.elapsed().as_millis() as u64;
+                    if status.is_success() {
+                        TestConnectionResult {
+                            ok: true,
+                            provider: "gemini".to_string(),
+                            model: model.to_string(),
+                            latency_ms: latency,
+                            message: format!("Connected successfully to Gemini {} (HTTP {}).", model, status.as_u16()),
+                        }
+                    } else {
+                        let snippet: String = resp
+                            .text()
+                            .await
+                            .unwrap_or_default()
+                            .chars()
+                            .take(180)
+                            .collect();
+                        TestConnectionResult {
+                            ok: false,
+                            provider: "gemini".to_string(),
+                            model: model.to_string(),
+                            latency_ms: latency,
+                            message: format!("HTTP {} from Gemini: {}", status.as_u16(), snippet),
+                        }
+                    }
+                }
+                Err(e) => TestConnectionResult {
+                    ok: false,
+                    provider: "gemini".to_string(),
+                    model: model.to_string(),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    message: format!("Connection failed: {}", e),
+                },
+            }
+        }
+        other => TestConnectionResult {
+            ok: false,
+            provider: other.to_string(),
+            model: settings.model_name.clone(),
+            latency_ms: start.elapsed().as_millis() as u64,
+            message: format!("Unknown AI provider: {}", other),
+        },
+    }
+}
+
+/// Regenerates a single replacement question preserving its type and complexity.
+pub async fn regenerate_single_question(
+    source_text: &str,
+    source_filename: &str,
+    exam_style: &str,
+    previous: &Question,
+    settings: &AppSettings,
+) -> (Question, String, Option<String>) {
+    let sc = if previous.q_type == "scenario" { 1 } else { 0 };
+    let def = 1 - sc;
+    let req = GenerateTestRequest {
+        title: previous.topic.clone(),
+        description: String::new(),
+        source_filename: source_filename.to_string(),
+        source_type: "txt".to_string(),
+        source_text: source_text.to_string(),
+        exam_style: exam_style.to_string(),
+        question_count: 1,
+        complexity: previous.complexity.clone(),
+        time_limit_minutes: 5,
+        passing_score: 70.0,
+        created_by: String::new(),
+    };
+
+    let mut fallback_reason: Option<String> = None;
+
+    if settings.ai_provider == "openai" && !settings.api_key.trim().is_empty() {
+        match generate_via_openai(&req, settings, 1, sc, def).await {
+            Ok(mut qs) if !qs.is_empty() => {
+                let q = qs.remove(0);
+                return (q, format!("AI ({})", settings.model_name), None);
+            }
+            Ok(_) => {
+                fallback_reason = Some("OpenAI returned zero questions on regeneration.".to_string());
+            }
+            Err(e) => fallback_reason = Some(e),
+        }
+    } else if settings.ai_provider == "gemini" && !settings.api_key.trim().is_empty() {
+        match generate_via_gemini(&req, settings, 1, sc, def).await {
+            Ok(mut qs) if !qs.is_empty() => {
+                let q = qs.remove(0);
+                return (q, format!("Gemini ({})", settings.model_name), None);
+            }
+            Ok(_) => {
+                fallback_reason = Some("Gemini returned zero questions on regeneration.".to_string());
+            }
+            Err(e) => fallback_reason = Some(e),
+        }
+    } else if settings.ai_provider != "local" {
+        fallback_reason = Some(format!(
+            "{} provider is selected, but no API key is configured in OS Keyring.",
+            settings.ai_provider
+        ));
+    }
+
+    // Offset seed so the local synthesizer chooses a different sentence/frame than rank_order
+    let offset = (previous.rank_order.max(0) as usize) + 3;
+    let mut qs = generate_local_exam(&req, sc, def, offset);
+    let replacement = qs.remove(0);
+    let engine = if fallback_reason.is_some() {
+        "Local Exam Synthesizer (API fallback)".to_string()
+    } else {
+        "Local Exam Synthesizer (Offline AI)".to_string()
+    };
+    (replacement, engine, fallback_reason)
 }
 
 fn build_prompt(
@@ -242,6 +669,7 @@ fn generate_local_exam(
     req: &GenerateTestRequest,
     scenario_target: i32,
     definition_target: i32,
+    seed_offset: usize,
 ) -> Vec<Question> {
     let sentences = extract_informative_sentences(&req.source_text);
     let terms = extract_key_terms(&req.source_text);
@@ -264,17 +692,24 @@ fn generate_local_exam(
         ("A junior engineer is configuring a new environment described in your documentation.", "Which configuration directly follows the documented requirement?"),
         ("A small team is reviewing operational procedures for their workload.", "Which action best matches the guideline stated in the source material?"),
         ("During onboarding, a developer needs to verify how a core component works.", "Which statement accurately reflects the documented behavior?"),
+        ("An analyst is auditing a basic workflow against team standards.", "Which option aligns with the baseline expectation described in the guide?"),
+        ("A project coordinator is drafting a checklist for an upcoming release.", "Which practice should be included based on the reference material?"),
     ];
     let scenario_frames_med = [
         ("A growing enterprise is modernizing its production workload while maintaining strict reliability targets.", "Which architectural decision BEST satisfies this requirement based on the source guidance?"),
         ("An operations team recently observed inconsistent behavior during peak traffic windows and wants a standardized fix.", "Which approach should the team implement FIRST?"),
         ("A solutions architect is preparing a design review for a regulated business unit with audit obligations.", "Which option aligns MOST closely with the documented best practice?"),
         ("A cloud platform team must balance deployment speed, security posture, and maintainability across multiple environments.", "Which solution is MOST appropriate?"),
+        ("Multiple product squads are sharing foundational assets and need consistent accountability across lifecycles.", "Which action BEST resolves this operational gap?"),
+        ("Before scaling a new analytical capability into production, reviewers flag governance and quality risks.", "Which control directly mitigates these risks according to the guide?"),
     ];
     let scenario_frames_high = [
         ("A global organization faces strict SLA commitments, multi-region failover requirements, and zero-trust security audits across distributed teams.", "Which combination of design choices delivers the MOST resilient, compliant outcome with minimal operational overhead?"),
         ("Following a post-incident review, leadership mandates eliminating single points of failure while simultaneously reducing manual intervention and long-term cost.", "Which strategy BEST addresses all of these constraints?"),
         ("A principal architect is redesigning a mission-critical pipeline under tight latency, data integrity, and least-privilege constraints.", "Which implementation fulfills EVERY stated constraint according to the source specification?"),
+        ("An enterprise governance board is consolidating disparate regional platforms ahead of a strict regulatory inspection with zero tolerance for drift.", "Which remediation plan BEST establishes auditable, end-to-end compliance?"),
+        ("A heavily regulated business unit must synchronize lineage, versioning, and automated quality gates across dozens of cross-functional pipelines.", "Which operating approach yields the MOST sustainable long-term maturity?"),
+        ("During peak load, conflicting schema changes across upstream producers threaten downstream SLA guarantees and reproducibility.", "Which corrective design BEST prevents recurrence without stalling delivery velocity?"),
     ];
 
     let distractor_templates = [
@@ -305,7 +740,8 @@ fn generate_local_exam(
     };
 
     // 1. Generate 70% Scenario-Based Questions
-    for i in 0..scenario_target as usize {
+    for raw_i in 0..scenario_target as usize {
+        let i = raw_i + seed_offset;
         let complexity = pick_complexity(i);
         let sentence = if !sentences.is_empty() {
             &sentences[i % sentences.len()]
@@ -392,7 +828,8 @@ fn generate_local_exam(
     .into_iter()
     .collect();
 
-    for i in 0..definition_target as usize {
+    for raw_i in 0..definition_target as usize {
+        let i = raw_i + seed_offset;
         let complexity = pick_complexity(i + scenario_target as usize);
 
         if i < acronyms.len() {
@@ -410,10 +847,13 @@ fn generate_local_exam(
                         });
                     format!("{} — referenced in the source as: {}", abbr, context)
                 });
-            let prompt = format!(
-                "In the context of {} and the uploaded specification, what does the abbreviation \"{}\" represent?",
-                req.exam_style, abbr
-            );
+            let def_prompts = [
+                format!("What does the abbreviation \"{}\" stand for or represent in {}?", abbr, req.exam_style),
+                format!("Which description accurately explains the acronym \"{}\"?", abbr),
+                format!("When reviewing technical documentation, how is \"{}\" defined?", abbr),
+                format!("Select the BEST definition for the abbreviation \"{}\".", abbr),
+            ];
+            let prompt = def_prompts[i % def_prompts.len()].clone();
             let d1 = "A deprecated legacy protocol used solely for offline tape-backup scheduling".to_string();
             let d2 = "An internal billing code denoting discounted multi-year hardware reservations".to_string();
             let d3 = "A proprietary client-side rendering engine unrelated to architecture or governance".to_string();
@@ -497,7 +937,7 @@ pub fn validate_and_rank(
     engine_used: &str,
 ) -> ValidationSummary {
     let source_tokens = tokenize(source_text);
-    let mut seen_token_sets: Vec<HashSet<String>> = Vec::new();
+    let mut seen_items: Vec<(String, String, HashSet<String>)> = Vec::new();
     let mut duplicate_pairs = 0;
 
     for q in questions.iter_mut() {
@@ -571,11 +1011,17 @@ pub fn validate_and_rank(
         }
 
         // 5. Duplicate detection via Jaccard similarity
-        let prompt_tokens = tokenize(&q.prompt);
+        // Compare topic + prompt + explanation so distinct acronyms/definitions sharing boilerplate
+        // phrasing are not falsely flagged as duplicates.
+        let compare_tokens = tokenize(&format!("{} {} {}", q.topic, q.prompt, q.explanation));
+        let norm_topic = q.topic.trim().to_lowercase();
         let mut max_sim = 0.0_f64;
-        for prev in &seen_token_sets {
-            let inter = prompt_tokens.intersection(prev).count() as f64;
-            let union = prompt_tokens.union(prev).count() as f64;
+        for (prev_type, prev_topic, prev_tokens) in &seen_items {
+            if q.q_type == "definition" && prev_type == "definition" && norm_topic != *prev_topic {
+                continue;
+            }
+            let inter = compare_tokens.intersection(prev_tokens).count() as f64;
+            let union = compare_tokens.union(prev_tokens).count() as f64;
             if union > 0.0 {
                 let sim = inter / union;
                 if sim > max_sim {
@@ -583,17 +1029,17 @@ pub fn validate_and_rank(
                 }
             }
         }
-        if max_sim >= 0.72 {
+        if max_sim >= 0.78 {
             duplicate_pairs += 1;
             score -= 25.0;
             flagged = true;
             notes.push(format!("High similarity ({:.0}%) with another question", max_sim * 100.0));
-        } else if max_sim >= 0.52 {
+        } else if max_sim >= 0.62 {
             score -= 8.0;
             warned = true;
             notes.push(format!("Moderate overlap ({:.0}%) with another item", max_sim * 100.0));
         }
-        seen_token_sets.push(prompt_tokens);
+        seen_items.push((q.q_type.clone(), norm_topic, compare_tokens));
 
         // Mild complexity depth weighting for natural ranking spread
         score += match q.complexity.as_str() {
@@ -665,15 +1111,26 @@ pub fn validate_and_rank(
         max_quality_score,
         duplicate_pairs,
         engine_used: engine_used.to_string(),
+        fallback_reason: None,
     }
 }
 
 // ---- Text Helpers ----
 
 fn extract_informative_sentences(text: &str) -> Vec<String> {
+    let skip_prefixes = [
+        "learning objective:",
+        "table of contents",
+        "by the end of this reading",
+        "objectives:",
+    ];
     let mut out = Vec::new();
     for raw in text.split(&['.', '\n', '!', '?'][..]) {
         let s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lower = s.to_lowercase();
+        if skip_prefixes.iter().any(|p| lower.starts_with(p)) {
+            continue;
+        }
         if s.len() >= 40 && s.len() <= 360 {
             out.push(s);
         }
@@ -771,4 +1228,63 @@ fn capitalize_words(s: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_batches_preserve_exact_totals() {
+        for (total, sc, def) in [(10, 7, 3), (30, 21, 9), (50, 35, 15)] {
+            let batches = build_generation_batches(total, sc, def, 15);
+            assert!(batches.iter().all(|(s, d)| s + d <= 15));
+            assert_eq!(batches.iter().map(|(s, _)| s).sum::<i32>(), sc);
+            assert_eq!(batches.iter().map(|(_, d)| d).sum::<i32>(), def);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_connection_local_succeeds() {
+        let s = AppSettings {
+            ai_provider: "local".to_string(),
+            api_base_url: String::new(),
+            api_key: String::new(),
+            model_name: String::new(),
+            default_passing_score: 70.0,
+            db_path: String::new(),
+        };
+        let res = test_connection(&s).await;
+        assert!(res.ok);
+    }
+
+    #[tokio::test]
+    async fn empty_openai_key_reports_explicit_fallback_reason() {
+        let req = GenerateTestRequest {
+            title: "Fallback Test".to_string(),
+            description: String::new(),
+            source_filename: "notes.txt".to_string(),
+            source_type: "txt".to_string(),
+            source_text: "IAM roles enforce least privilege and VPC uses CIDR blocks with NAT Gateway for outbound patching. RPO and RTO define recovery targets.".to_string(),
+            exam_style: "AWS Certification".to_string(),
+            question_count: 10,
+            complexity: "medium".to_string(),
+            time_limit_minutes: 20,
+            passing_score: 70.0,
+            created_by: "usr-admin-001".to_string(),
+        };
+        let s = AppSettings {
+            ai_provider: "openai".to_string(),
+            api_base_url: "https://api.openai.com/v1".to_string(),
+            api_key: "".to_string(),
+            model_name: "gpt-4o-mini".to_string(),
+            default_passing_score: 70.0,
+            db_path: String::new(),
+        };
+        let (qs, validation) = generate_and_rank_questions(&req, &s).await.unwrap();
+        assert_eq!(qs.len(), 10);
+        assert_eq!(validation.scenario_count, 7);
+        assert_eq!(validation.definition_count, 3);
+        assert!(validation.fallback_reason.is_some());
+    }
 }

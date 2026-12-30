@@ -201,6 +201,42 @@ fn delete_question(
 }
 
 #[tauri::command]
+async fn regenerate_question(
+    state: State<'_, AppState>,
+    token: String,
+    question_id: String,
+) -> Result<RegenerateQuestionResponse, String> {
+    state.sessions.require_admin(&token)?;
+    let (test_id, source_text, source_filename, exam_style, prev_q) =
+        state.db.get_question_regen_context(&question_id)?;
+    let settings = state.db.get_settings()?;
+    let (replacement, engine_used, fallback_reason) =
+        ai_engine::regenerate_single_question(&source_text, &source_filename, &exam_style, &prev_q, &settings).await;
+    let test = state.db.replace_question_and_rerank(
+        &test_id,
+        &question_id,
+        &replacement,
+        &source_text,
+        &engine_used,
+    )?;
+    Ok(RegenerateQuestionResponse {
+        test,
+        engine_used,
+        fallback_reason,
+    })
+}
+
+#[tauri::command]
+async fn test_ai_connection(
+    state: State<'_, AppState>,
+    token: String,
+    settings: AppSettings,
+) -> Result<TestConnectionResult, String> {
+    state.sessions.require_admin(&token)?;
+    Ok(ai_engine::test_connection(&settings).await)
+}
+
+#[tauri::command]
 fn submit_attempt(
     state: State<AppState>,
     token: String,
@@ -380,6 +416,8 @@ pub fn run() {
             delete_test,
             update_question,
             delete_question,
+            regenerate_question,
+            test_ai_connection,
             submit_attempt,
             list_attempts,
             get_attempt_detail,

@@ -10,6 +10,7 @@ import {
   Trash2,
   Globe,
   RotateCcw,
+  RefreshCw,
 } from "lucide-react";
 import { api, fileToBase64 } from "../api";
 import type {
@@ -56,6 +57,8 @@ export const TestBuilder: React.FC<Props> = ({
 
   const [createdTest, setCreatedTest] = useState<TestDetail | null>(initialTest ?? null);
   const [validation, setValidation] = useState<ValidationSummary | null>(null);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
+  const [regenId, setRegenId] = useState<string | null>(null);
   const [filterType, setFilterType] = useState<"all" | "scenario" | "definition">("all");
 
   // Edit question modal state
@@ -119,6 +122,7 @@ export const TestBuilder: React.FC<Props> = ({
       });
       setCreatedTest(res.test);
       setValidation(res.validation);
+      setFallbackNotice(res.validation.fallbackReason ?? null);
       onToast(`Generated, validated & ranked ${res.test.questions.length} questions.`);
     } catch (err) {
       setError(String(err));
@@ -158,6 +162,22 @@ export const TestBuilder: React.FC<Props> = ({
       onToast("Question updated and marked valid.");
     } catch (err) {
       setError(String(err));
+    }
+  };
+
+  const regenerateQuestion = async (qid: string) => {
+    if (!createdTest) return;
+    setError(null);
+    setRegenId(qid);
+    try {
+      const res = await api.regenerateQuestion(qid);
+      setCreatedTest(res.test);
+      setFallbackNotice(res.fallbackReason ?? null);
+      onToast(`Question regenerated via ${res.engineUsed} and test re-ranked.`);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setRegenId(null);
     }
   };
 
@@ -243,6 +263,14 @@ export const TestBuilder: React.FC<Props> = ({
           </div>
         </div>
 
+        {fallbackNotice && (
+          <div className="alert alert-info" style={{ borderColor: "#fcd34d", background: "#fffbeb", color: "#92400e" }}>
+            <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+            <div>
+              <strong>AI Fallback Used:</strong> {fallbackNotice}
+            </div>
+          </div>
+        )}
         {error && <div className="alert alert-error">{error}</div>}
 
         <div className="kpi-grid">
@@ -317,6 +345,14 @@ export const TestBuilder: React.FC<Props> = ({
                 </span>
               </div>
               <div className="flex-row">
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => regenerateQuestion(q.id)}
+                  disabled={regenId === q.id}
+                  title="Regenerate this question and re-rank"
+                >
+                  <RefreshCw size={13} /> {regenId === q.id ? "Regen..." : "Regenerate"}
+                </button>
                 <button className="btn btn-secondary btn-sm" onClick={() => openEditQuestion(q)}>
                   <Edit3 size={13} /> Edit
                 </button>

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { Save, Database, Sparkles, HardDriveDownload, RotateCcw } from "lucide-react";
+import { Save, Database, Sparkles, HardDriveDownload, RotateCcw, Wifi, CheckCircle2, AlertTriangle } from "lucide-react";
 import { api, formatBytes, formatDate } from "../api";
-import type { AppSettings, BackupInfo } from "../types";
+import type { AppSettings, BackupInfo, TestConnectionResult } from "../types";
 import { Modal } from "./ConfirmDialog";
 
 interface Props {
@@ -14,8 +14,25 @@ export const SettingsView: React.FC<Props> = ({ onToast }) => {
   const [backingUp, setBackingUp] = useState(false);
   const [restoreTarget, setRestoreTarget] = useState<BackupInfo | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [connResult, setConnResult] = useState<TestConnectionResult | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const handleTestConnection = async () => {
+    if (!settings) return;
+    setTestingConn(true);
+    setConnResult(null);
+    setError(null);
+    try {
+      const res = await api.testAiConnection(settings);
+      setConnResult(res);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setTestingConn(false);
+    }
+  };
 
   const loadBackups = async () => {
     try {
@@ -158,9 +175,28 @@ export const SettingsView: React.FC<Props> = ({ onToast }) => {
             />
           </div>
 
-          <button type="submit" className="btn btn-primary" disabled={saving}>
-            <Save size={15} /> {saving ? "Saving..." : "Save Configuration"}
-          </button>
+          {connResult && (
+            <div className={`alert ${connResult.ok ? "alert-success" : "alert-error"}`}>
+              {connResult.ok ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+              <div>
+                <strong>{connResult.ok ? "Connection OK" : "Connection Failed"}</strong> ({connResult.latencyMs}ms): {connResult.message}
+              </div>
+            </div>
+          )}
+
+          <div className="flex-row">
+            <button type="submit" className="btn btn-primary" disabled={saving}>
+              <Save size={15} /> {saving ? "Saving..." : "Save Configuration"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleTestConnection}
+              disabled={testingConn}
+            >
+              <Wifi size={15} /> {testingConn ? "Testing..." : "Test Connection"}
+            </button>
+          </div>
         </form>
 
         <div className="card">

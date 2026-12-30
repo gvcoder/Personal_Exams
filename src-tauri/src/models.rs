@@ -123,6 +123,25 @@ pub struct ValidationSummary {
     pub max_quality_score: f64,
     pub duplicate_pairs: i32,
     pub engine_used: String,
+    pub fallback_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestConnectionResult {
+    pub ok: bool,
+    pub provider: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegenerateQuestionResponse {
+    pub test: TestDetail,
+    pub engine_used: String,
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -13,8 +13,10 @@ import type {
   InProgressAttempt,
   LeaderboardEntry,
   Question,
+  RegenerateQuestionResponse,
   SaveExamProgressRequest,
   SubmitAttemptRequest,
+  TestConnectionResult,
   TestDetail,
   TestSummary,
   UpdateQuestionRequest,
@@ -89,6 +91,18 @@ export const api = {
 
   deleteQuestion: (questionId: string) =>
     invoke<void>("delete_question", { token: requireToken(), questionId }),
+
+  regenerateQuestion: (questionId: string) =>
+    invoke<RegenerateQuestionResponse>("regenerate_question", {
+      token: requireToken(),
+      questionId,
+    }),
+
+  testAiConnection: (settings: AppSettings) =>
+    invoke<TestConnectionResult>("test_ai_connection", {
+      token: requireToken(),
+      settings,
+    }),
 
   submitAttempt: (req: SubmitAttemptRequest) =>
     invoke<AttemptDetail>("submit_attempt", { token: requireToken(), req }),

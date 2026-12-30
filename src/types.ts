@@ -110,6 +110,21 @@ export interface ValidationSummary {
   maxQualityScore: number;
   duplicatePairs: number;
   engineUsed: string;
+  fallbackReason?: string | null;
+}
+
+export interface TestConnectionResult {
+  ok: boolean;
+  provider: string;
+  model: string;
+  latencyMs: number;
+  message: string;
+}
+
+export interface RegenerateQuestionResponse {
+  test: TestDetail;
+  engineUsed: string;
+  fallbackReason?: string | null;
 }
 
 export interface GeneratedTestResponse {
